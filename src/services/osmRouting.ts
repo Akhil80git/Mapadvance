@@ -1,0 +1,923 @@
+import {OFFLINE_GAZETTEER, OFFLINE_ROAD_LINKS} from '../data/offlinePlaces';
+import {LatLng, PlaceResult, RouteAlternative, RouteStep, TravelMode} from '../types/maps';
+import {getRouteFromOfflineDb, haversineMeters, saveRouteToOfflineDb} from './offlineDb';
+import {fetchCorridorJunctions} from './osmSearch';
+
+interface OsrmManeuver {
+  type?: string;
+  modifier?: string;
+  location?: [number, number]; // [lng, lat]
+  exit?: number;
+}
+
+interface OsrmStep {
+  name?: string;
+  ref?: string;
+  distance: number;
+  duration: number;
+  maneuver: OsrmManeuver;
+}
+
+interface OsrmLeg {
+  summary?: string;
+  steps?: OsrmStep[];
+}
+
+interface OsrmRoute {
+  distance: number;
+  duration: number;
+  geometry: {
+    coordinates: [number, number][]; // [lng, lat][]
+  };
+  legs?: OsrmLeg[];
+}
+
+interface OsrmResponse {
+  code?: string;
+  routes?: OsrmRoute[];
+}
+
+interface ValhallaManeuver {
+  type: number;
+  instruction: string;
+  street_names?: string[];
+  time: number;
+  length: number; // in km when units='km'
+  begin_shape_index: number;
+}
+
+interface ValhallaLeg {
+  shape: string;
+  maneuvers: ValhallaManeuver[];
+  summary?: {
+    time: number;
+    length: number; // km
+  };
+}
+
+interface ValhallaTrip {
+  legs: ValhallaLeg[];
+  summary: {
+    time: number;
+    length: number; // km
+  };
+}
+
+interface ValhallaResponse {
+  trip?: ValhallaTrip;
+  alternates?: {trip: ValhallaTrip}[];
+}
+
+export interface RoutingBundleResult {
+  routes: RouteAlternative[];
+  suggestedViaPlaces: PlaceResult[];
+  fromCache: boolean;
+}
+
+function decodePolyline6(encoded: string): [number, number][] {
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+  const coords: [number, number][] = [];
+
+  while (index < encoded.length) {
+    let b: number;
+    let shift = 0;
+    let result = 0;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lat += result & 1 ? ~(result >> 1) : result >> 1;
+
+    shift = 0;
+    result = 0;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lng += result & 1 ? ~(result >> 1) : result >> 1;
+
+    coords.push([lat / 1e6, lng / 1e6]);
+  }
+  return coords;
+}
+
+function mapValhallaManeuverType(type: number): {type: string; modifier?: string} {
+  if (type >= 1 && type <= 3) return {type: 'depart'};
+  if (type >= 4 && type <= 6) return {type: 'arrive'};
+  if (type === 26 || type === 27) return {type: 'roundabout'};
+  if (type >= 9 && type <= 13) return {type: 'turn', modifier: 'right'};
+  if (type >= 14 && type <= 18) return {type: 'turn', modifier: 'left'};
+  if (type === 20 || type === 21 || type === 23) return {type: 'fork', modifier: 'right'};
+  if (type === 19 || type === 22 || type === 24) return {type: 'fork', modifier: 'left'};
+  return {type: 'continue'};
+}
+
+function findPassingPlacesOnRoute(
+  coords: [number, number][],
+  origin: LatLng,
+  dest: LatLng,
+  corridorPool: PlaceResult[]
+): string[] {
+  if (coords.length < 2 || corridorPool.length === 0) return [];
+  const stepStride = Math.max(1, Math.floor(coords.length / 80));
+  const hits: {name: string; order: number}[] = [];
+
+  for (const place of corridorPool) {
+    if (
+      haversineMeters(origin, place) < 1600 ||
+      haversineMeters(dest, place) < 1600
+    ) {
+      continue;
+    }
+    let bestDist = Infinity;
+    let bestIdx = 0;
+    for (let i = 0; i < coords.length; i += stepStride) {
+      const d = haversineMeters({lat: coords[i][0], lng: coords[i][1]}, place);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    if (bestDist <= 3400) {
+      hits.push({name: place.name, order: bestIdx});
+    }
+  }
+
+  hits.sort((a, b) => a.order - b.order);
+  const uniqueNames: string[] = [];
+  for (const h of hits) {
+    if (!uniqueNames.includes(h.name)) uniqueNames.push(h.name);
+    if (uniqueNames.length >= 3) break;
+  }
+  return uniqueNames;
+}
+
+interface NormalizedCandidate {
+  distanceMeters: number;
+  durationSeconds: number;
+  coordinates: [number, number][];
+  steps: RouteStep[];
+  roadNames: string[];
+  explicitViaNames: string[];
+  isBackroadProbe: boolean;
+}
+
+function convertValhallaTrip(
+  trip: ValhallaTrip,
+  mode: TravelMode,
+  explicitViaNames: string[],
+  isBackroadProbe: boolean
+): NormalizedCandidate | null {
+  if (!trip.legs?.length) return null;
+
+  const allCoords: [number, number][] = [];
+  const allSteps: RouteStep[] = [];
+  const roadNames: string[] = [];
+
+  trip.legs.forEach((leg, legIdx) => {
+    const legCoords = decodePolyline6(leg.shape);
+    const offset = allCoords.length;
+    for (let i = 0; i < legCoords.length; i++) {
+      if (i === 0 && offset > 0) continue;
+      allCoords.push(legCoords[i]);
+    }
+
+    for (const m of leg.maneuvers ?? []) {
+      if (m.type >= 4 && m.type <= 6 && legIdx < trip.legs.length - 1) continue;
+      const road = m.street_names?.[0] ?? '';
+      if (road && !roadNames.includes(road)) roadNames.push(road);
+      const mapped = mapValhallaManeuverType(m.type);
+      const pt = legCoords[Math.min(m.begin_shape_index, legCoords.length - 1)] ?? legCoords[0] ?? [0, 0];
+
+      allSteps.push({
+        instruction: m.instruction.replace(/\.$/, ''),
+        roadName: road || 'Local Connecting Road',
+        distanceMeters: Math.round((m.length || 0) * 1000),
+        durationSeconds: Math.round(m.time || 0),
+        maneuverType: mapped.type,
+        maneuverModifier: mapped.modifier,
+        location: pt,
+      });
+    }
+  });
+
+  if (allCoords.length < 2) return null;
+
+  const distMeters = Math.round((trip.summary.length || 0) * 1000);
+  // Adjust realistic two-wheeler/bike speed if needed
+  const durationSeconds =
+    mode === 'cycling'
+      ? Math.max(60, Math.round(distMeters / 6.2))
+      : Math.max(60, Math.round(trip.summary.time || distMeters / 10));
+
+  return {
+    distanceMeters: distMeters,
+    durationSeconds,
+    coordinates: allCoords,
+    steps: allSteps,
+    roadNames,
+    explicitViaNames,
+    isBackroadProbe,
+  };
+}
+
+async function queryValhalla(
+  locations: {lat: number; lon: number; type?: 'break' | 'through'}[],
+  costing: 'auto' | 'motorcycle' | 'bicycle' | 'pedestrian',
+  costingOptions: Record<string, unknown>,
+  alternates: number,
+  signal?: AbortSignal
+): Promise<ValhallaTrip[]> {
+  try {
+    const res = await fetch('https://valhalla1.openstreetmap.de/route', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        locations,
+        costing,
+        costing_options: {[costing]: costingOptions},
+        alternates,
+        units: 'km',
+        language: 'en-US',
+      }),
+      signal,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as ValhallaResponse;
+    const trips: ValhallaTrip[] = [];
+    if (data.trip) trips.push(data.trip);
+    for (const alt of data.alternates ?? []) {
+      if (alt.trip) trips.push(alt.trip);
+    }
+    return trips;
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') throw err;
+    return [];
+  }
+}
+
+function formatOsrmManeuverInstruction(step: OsrmStep): string {
+  const m = step.maneuver;
+  const road = step.name || step.ref || '';
+  const onto = road ? ` onto ${road}` : '';
+  const mod = m.modifier ? m.modifier.replace(/_/g, ' ') : '';
+
+  switch (m.type) {
+    case 'depart':
+      return road ? `Head ${mod || 'forward'} on ${road}` : `Start moving ${mod || 'forward'}`;
+    case 'arrive':
+      return road ? `Arrive at ${road}` : 'Arrive at stop / destination';
+    case 'turn':
+      return `Turn ${mod || 'ahead'}${onto}`;
+    case 'new name':
+      return road ? `Continue onto ${road}` : 'Continue straight';
+    case 'continue':
+      return road ? `Continue ${mod || 'straight'} on ${road}` : `Continue ${mod || 'straight'}`;
+    case 'merge':
+      return `Merge ${mod || ''}${onto}`.trim();
+    case 'fork':
+      return `Keep ${mod || 'right'} at the fork${onto}`;
+    case 'roundabout':
+    case 'rotary':
+      return `Take roundabout${m.exit ? ` exit ${m.exit}` : ''}${onto}`;
+    case 'end of road':
+      return `At end of road, turn ${mod || 'ahead'}${onto}`;
+    default:
+      return road ? `Follow ${road}` : `Continue ${mod || 'ahead'}`;
+  }
+}
+
+function convertOsrmToNormalized(
+  raw: OsrmRoute,
+  mode: TravelMode,
+  usedCarFallback: boolean,
+  explicitViaNames: string[],
+  isBackroadProbe: boolean
+): NormalizedCandidate | null {
+  const coords: [number, number][] = (raw.geometry?.coordinates ?? []).map(([lng, lat]) => [
+    lat,
+    lng,
+  ]);
+  if (coords.length < 2) return null;
+
+  const durationSeconds = usedCarFallback
+    ? mode === 'cycling'
+      ? Math.max(60, Math.round(raw.distance / 6.2))
+      : mode === 'walking'
+      ? Math.max(60, Math.round(raw.distance / 1.32))
+      : raw.duration
+    : raw.duration;
+
+  const steps: RouteStep[] = [];
+  const roadNames: string[] = [];
+  const legs = raw.legs ?? [];
+
+  legs.forEach((leg, legIdx) => {
+    for (const s of leg.steps ?? []) {
+      if (s.maneuver.type === 'arrive' && legIdx < legs.length - 1) continue;
+      const road = s.name?.trim() || s.ref?.trim() || '';
+      if (road && !roadNames.includes(road)) roadNames.push(road);
+      steps.push({
+        instruction: formatOsrmManeuverInstruction(s),
+        roadName: road || 'Local Road',
+        distanceMeters: s.distance,
+        durationSeconds: usedCarFallback
+          ? mode === 'cycling'
+            ? Math.round(s.distance / 6.2)
+            : Math.round(s.distance / 1.32)
+          : s.duration,
+        maneuverType: s.maneuver.type ?? 'continue',
+        maneuverModifier: s.maneuver.modifier,
+        location: s.maneuver.location
+          ? [s.maneuver.location[1], s.maneuver.location[0]]
+          : coords[0],
+      });
+    }
+  });
+
+  return {
+    distanceMeters: Math.round(raw.distance),
+    durationSeconds: Math.round(durationSeconds),
+    coordinates: coords,
+    steps,
+    roadNames,
+    explicitViaNames,
+    isBackroadProbe,
+  };
+}
+
+function finalizeCandidates(
+  candidates: NormalizedCandidate[],
+  origin: LatLng,
+  dest: LatLng,
+  mode: TravelMode,
+  corridorPool: PlaceResult[],
+  hasExplicitViaStops: boolean
+): RouteAlternative[] {
+  if (!candidates.length) return [];
+
+  // Deduplicate routes with very similar distance + midpoint geometry
+  const unique: NormalizedCandidate[] = [];
+  for (const c of candidates) {
+    const mid = c.coordinates[Math.floor(c.coordinates.length / 2)];
+    const isDuplicate = unique.some((u) => {
+      const uMid = u.coordinates[Math.floor(u.coordinates.length / 2)];
+      const midDist = haversineMeters({lat: mid[0], lng: mid[1]}, {lat: uMid[0], lng: uMid[1]});
+      return (
+        Math.abs(u.distanceMeters - c.distanceMeters) < 400 &&
+        midDist < 650
+      );
+    });
+    if (!isDuplicate) unique.push(c);
+  }
+
+  // Filter absurd detours relative to shortest path
+  const minDist = Math.min(...unique.map((u) => u.distanceMeters));
+  const pool = unique.filter(
+    (u) => !u.isBackroadProbe || u.distanceMeters <= minDist * 1.75
+  );
+  const valid = pool.length > 0 ? pool : unique;
+
+  let fastestIdx = 0;
+  let shortestIdx = 0;
+  let longestDistance = valid[0].distanceMeters;
+
+  valid.forEach((p, i) => {
+    if (p.durationSeconds < valid[fastestIdx].durationSeconds) fastestIdx = i;
+    if (p.distanceMeters < valid[shortestIdx].distanceMeters) shortestIdx = i;
+    if (p.distanceMeters > longestDistance) longestDistance = p.distanceMeters;
+  });
+
+  const alternatives: RouteAlternative[] = valid.map((p, i) => {
+    let label: RouteAlternative['label'] = 'Alternate';
+    let isShortcut = false;
+
+    if (hasExplicitViaStops) {
+      label = 'Via Custom Stop';
+      isShortcut = true;
+    } else if (i === fastestIdx && i === shortestIdx) {
+      label = 'Fastest & Shortest';
+      isShortcut = true;
+    } else if (i === shortestIdx) {
+      label = 'Shortest Shortcut';
+      isShortcut = true;
+    } else if (i === fastestIdx) {
+      label = 'Fastest';
+    } else if (p.isBackroadProbe || p.distanceMeters < longestDistance - 400) {
+      label = 'Local Road Shortcut';
+      isShortcut = true;
+    }
+
+    const passingTowns =
+      p.explicitViaNames.length > 0
+        ? p.explicitViaNames
+        : findPassingPlacesOnRoute(p.coordinates, origin, dest, corridorPool);
+    const roads = p.roadNames.slice(0, 2).join(' · ');
+
+    const viaSummary =
+      passingTowns.length > 0 && roads
+        ? `${passingTowns.join(' · ')} (${roads})`
+        : passingTowns.length > 0
+        ? passingTowns.join(' · ')
+        : roads || 'Connected Road Network';
+
+    const savedDist = longestDistance - p.distanceMeters;
+
+    return {
+      id: `route-${mode}-${i}-${p.distanceMeters}`,
+      label,
+      isShortcut,
+      isOfflineEstimate: false,
+      viaSummary,
+      viaNodeName: passingTowns[0],
+      distanceMeters: p.distanceMeters,
+      durationSeconds: p.durationSeconds,
+      coordinates: p.coordinates,
+      steps: p.steps,
+      savedDistanceMeters: savedDist > 150 ? savedDist : undefined,
+    };
+  });
+
+  alternatives.sort((a, b) => {
+    const rank = (l: RouteAlternative['label']) =>
+      l === 'Fastest & Shortest'
+        ? 0
+        : l === 'Shortest Shortcut'
+        ? 1
+        : l === 'Fastest'
+        ? 2
+        : l === 'Local Road Shortcut'
+        ? 3
+        : 4;
+    return rank(a.label) - rank(b.label);
+  });
+
+  return alternatives.slice(0, 5);
+}
+
+function compassBearing(a: LatLng, b: LatLng): string {
+  const y = Math.sin(((b.lng - a.lng) * Math.PI) / 180) * Math.cos((b.lat * Math.PI) / 180);
+  const x =
+    Math.cos((a.lat * Math.PI) / 180) * Math.sin((b.lat * Math.PI) / 180) -
+    Math.sin((a.lat * Math.PI) / 180) *
+      Math.cos((b.lat * Math.PI) / 180) *
+      Math.cos(((b.lng - a.lng) * Math.PI) / 180);
+  const deg = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+  const dirs = ['North', 'North-East', 'East', 'South-East', 'South', 'South-West', 'West', 'North-West'];
+  return dirs[Math.round(deg / 45) % 8];
+}
+
+export function buildOfflineDirectRoute(
+  origin: LatLng,
+  dest: LatLng,
+  mode: TravelMode,
+  viaStops: PlaceResult[] = []
+): RouteAlternative[] {
+  const waypoints: LatLng[] = [origin, ...viaStops, dest];
+  const coords: [number, number][] = waypoints.map((p) => [p.lat, p.lng]);
+
+  let straightMeters = 0;
+  for (let i = 0; i < waypoints.length - 1; i++) {
+    straightMeters += haversineMeters(waypoints[i], waypoints[i + 1]);
+  }
+  const estRoadMeters = Math.round(straightMeters * 1.22);
+  const speedMps = mode === 'driving' ? 10.5 : mode === 'cycling' ? 5.8 : 1.32;
+  const durationSeconds = Math.max(60, Math.round(estRoadMeters / speedMps));
+  const bearing = compassBearing(origin, dest);
+  const viaNames = viaStops.map((v) => v.name).join(' · ');
+
+  const steps: RouteStep[] = viaStops.map((stop, idx) => ({
+    instruction: `Connect via ${stop.name}`,
+    roadName: stop.subtitle || 'Connecting Road',
+    distanceMeters: Math.round(haversineMeters(waypoints[idx], stop) * 1.22),
+    durationSeconds: Math.round((haversineMeters(waypoints[idx], stop) * 1.22) / speedMps),
+    maneuverType: 'continue',
+    location: [stop.lat, stop.lng],
+  }));
+
+  if (steps.length === 0) {
+    steps.push({
+      instruction: `Head ${bearing} toward destination (offline estimate)`,
+      roadName: 'Direct Bearing Corridor',
+      distanceMeters: estRoadMeters,
+      durationSeconds,
+      maneuverType: 'depart',
+      location: [origin.lat, origin.lng],
+    });
+  }
+
+  steps.push({
+    instruction: 'Arrive near destination',
+    roadName: 'Destination Area',
+    distanceMeters: 0,
+    durationSeconds: 0,
+    maneuverType: 'arrive',
+    location: [dest.lat, dest.lng],
+  });
+
+  return [
+    {
+      id: `offline-direct-${mode}-${viaStops.length}`,
+      label: viaStops.length > 0 ? 'Via Custom Stop' : 'Offline Direct',
+      isShortcut: true,
+      isOfflineEstimate: true,
+      viaSummary: viaNames ? `via ${viaNames} (Offline)` : `Heading ${bearing} · Offline Estimate`,
+      distanceMeters: estRoadMeters,
+      durationSeconds,
+      coordinates: coords,
+      steps,
+    },
+  ];
+}
+
+function buildOfflineCorridorRoutes(
+  origin: LatLng,
+  dest: LatLng,
+  mode: TravelMode
+): RouteAlternative[] {
+  const nodeMap = new Map<string, PlaceResult>();
+  for (const p of OFFLINE_GAZETTEER) nodeMap.set(p.id, p);
+
+  const adj = new Map<string, {to: string; road: string; dist: number}[]>();
+  for (const [a, b, road] of OFFLINE_ROAD_LINKS) {
+    const pA = nodeMap.get(a);
+    const pB = nodeMap.get(b);
+    if (!pA || !pB) continue;
+    const dist = haversineMeters(pA, pB) * 1.18;
+    if (!adj.has(a)) adj.set(a, []);
+    if (!adj.has(b)) adj.set(b, []);
+    adj.get(a)!.push({to: b, road, dist});
+    adj.get(b)!.push({to: a, road, dist});
+  }
+
+  let startNode: PlaceResult | null = null;
+  let startDist = Infinity;
+  let endNode: PlaceResult | null = null;
+  let endDist = Infinity;
+
+  for (const p of OFFLINE_GAZETTEER) {
+    if (!adj.has(p.id)) continue;
+    const dO = haversineMeters(origin, p);
+    const dD = haversineMeters(dest, p);
+    if (dO < startDist) {
+      startDist = dO;
+      startNode = p;
+    }
+    if (dD < endDist) {
+      endDist = dD;
+      endNode = p;
+    }
+  }
+
+  if (!startNode || !endNode || startNode.id === endNode.id || startDist > 55_000 || endDist > 55_000) {
+    return buildOfflineDirectRoute(origin, dest, mode);
+  }
+
+  const runDijkstra = (penalizedNodes: Set<string>): {path: string[]; roads: string[]; dist: number} | null => {
+    const distMap = new Map<string, number>();
+    const prev = new Map<string, {node: string; road: string}>();
+    const visited = new Set<string>();
+    distMap.set(startNode!.id, 0);
+
+    while (true) {
+      let cur: string | null = null;
+      let curBest = Infinity;
+      for (const [id, d] of distMap.entries()) {
+        if (!visited.has(id) && d < curBest) {
+          curBest = d;
+          cur = id;
+        }
+      }
+      if (!cur || cur === endNode!.id) break;
+      visited.add(cur);
+
+      for (const edge of adj.get(cur) ?? []) {
+        if (visited.has(edge.to)) continue;
+        const penalty = penalizedNodes.has(edge.to) ? 2.4 : 1.0;
+        const nextDist = curBest + edge.dist * penalty;
+        if (nextDist < (distMap.get(edge.to) ?? Infinity)) {
+          distMap.set(edge.to, nextDist);
+          prev.set(edge.to, {node: cur, road: edge.road});
+        }
+      }
+    }
+
+    if (!prev.has(endNode!.id)) return null;
+    const path: string[] = [];
+    const roads: string[] = [];
+    let walk: string | undefined = endNode!.id;
+    let realDist = 0;
+    while (walk) {
+      path.unshift(walk);
+      const p = prev.get(walk);
+      if (p) {
+        roads.unshift(p.road);
+        const edge = adj.get(p.node)?.find((e) => e.to === walk);
+        realDist += edge?.dist ?? 0;
+        walk = p.node;
+      } else {
+        walk = undefined;
+      }
+    }
+    return {path, roads, dist: realDist};
+  };
+
+  const foundPaths: {path: string[]; roads: string[]; dist: number}[] = [];
+  const penalized = new Set<string>();
+
+  for (let k = 0; k < 3; k++) {
+    const res = runDijkstra(penalized);
+    if (!res) break;
+    const key = res.path.join('->');
+    if (!foundPaths.some((f) => f.path.join('->') === key)) {
+      foundPaths.push(res);
+    }
+    for (const nid of res.path.slice(1, -1)) penalized.add(nid);
+  }
+
+  if (!foundPaths.length) return buildOfflineDirectRoute(origin, dest, mode);
+
+  const speedMps = mode === 'driving' ? 10.5 : mode === 'cycling' ? 5.8 : 1.32;
+  const minDist = Math.min(...foundPaths.map((f) => f.dist));
+
+  return foundPaths
+    .filter((f) => f.dist <= minDist * 1.85)
+    .map((f, idx) => {
+      const totalMeters = Math.round(startDist * 1.18 + f.dist + endDist * 1.18);
+      const durationSeconds = Math.max(60, Math.round(totalMeters / speedMps));
+      const middleNames = f.path
+        .slice(1, -1)
+        .map((id) => nodeMap.get(id)?.name)
+        .filter((n): n is string => Boolean(n));
+
+      const coords: [number, number][] = [
+        [origin.lat, origin.lng],
+        ...f.path.map((id) => {
+          const p = nodeMap.get(id)!;
+          return [p.lat, p.lng] as [number, number];
+        }),
+        [dest.lat, dest.lng],
+      ];
+
+      const steps: RouteStep[] = [
+        {
+          instruction: `Head toward ${startNode!.name}`,
+          roadName: 'Connector Road',
+          distanceMeters: Math.round(startDist * 1.18),
+          durationSeconds: Math.round((startDist * 1.18) / speedMps),
+          maneuverType: 'depart',
+          location: [origin.lat, origin.lng],
+        },
+        ...f.path.slice(1).map((id, stepIdx) => {
+          const node = nodeMap.get(id)!;
+          const prevNode = nodeMap.get(f.path[stepIdx])!;
+          const segDist = Math.round(haversineMeters(prevNode, node) * 1.18);
+          return {
+            instruction: `Connect through ${node.name} via ${f.roads[stepIdx] ?? 'Local Road'}`,
+            roadName: f.roads[stepIdx] ?? 'Local Road',
+            distanceMeters: segDist,
+            durationSeconds: Math.round(segDist / speedMps),
+            maneuverType: 'continue',
+            location: [node.lat, node.lng] as [number, number],
+          };
+        }),
+        {
+          instruction: 'Arrive at destination (offline corridor)',
+          roadName: 'Destination Area',
+          distanceMeters: Math.round(endDist * 1.18),
+          durationSeconds: Math.round((endDist * 1.18) / speedMps),
+          maneuverType: 'arrive',
+          location: [dest.lat, dest.lng],
+        },
+      ];
+
+      return {
+        id: `offline-corridor-${idx}-${f.path.join('-')}`,
+        label: idx === 0 ? 'Shortest Shortcut' : 'Offline Corridor',
+        isShortcut: true,
+        isOfflineEstimate: true,
+        viaSummary:
+          middleNames.length > 0
+            ? `${middleNames.join(' · ')} (Offline Road Link)`
+            : `${f.roads.slice(0, 2).join(' · ')} (Offline)`,
+        viaNodeName: middleNames[0],
+        distanceMeters: totalMeters,
+        durationSeconds,
+        coordinates: coords,
+        steps,
+      };
+    });
+}
+
+async function queryOsrmUrl(url: string, signal?: AbortSignal): Promise<OsrmRoute[] | null> {
+  try {
+    const res = await fetch(url, {signal});
+    if (!res.ok) return null;
+    const data = (await res.json()) as OsrmResponse;
+    if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
+      return data.routes;
+    }
+    return null;
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') throw err;
+    return null;
+  }
+}
+
+async function fetchOsrmFallback(
+  waypoints: LatLng[],
+  mode: TravelMode,
+  signal?: AbortSignal
+): Promise<{routes: OsrmRoute[] | null; usedCarFallback: boolean}> {
+  const coordsParam = waypoints.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
+  const query = `alternatives=3&steps=true&geometries=geojson&overview=full`;
+  const routedProfile =
+    mode === 'driving' ? 'routed-car' : mode === 'cycling' ? 'routed-bike' : 'routed-foot';
+
+  const rawDe = await queryOsrmUrl(
+    `https://routing.openstreetmap.de/${routedProfile}/route/v1/driving/${coordsParam}?${query}`,
+    signal
+  );
+  if (rawDe?.length) return {routes: rawDe, usedCarFallback: false};
+
+  const rawPub = await queryOsrmUrl(
+    `https://router.project-osrm.org/route/v1/driving/${coordsParam}?${query}`,
+    signal
+  );
+  return {routes: rawPub, usedCarFallback: mode !== 'driving'};
+}
+
+export async function calculateFreeOsmRoutes(
+  origin: LatLng,
+  dest: LatLng,
+  mode: TravelMode,
+  viaStops: PlaceResult[] = [],
+  signal?: AbortSignal
+): Promise<RoutingBundleResult> {
+  if (navigator.onLine) {
+    const corridorPromise = fetchCorridorJunctions(origin, dest, signal);
+    const valhallaCosting: 'auto' | 'motorcycle' | 'bicycle' | 'pedestrian' =
+      mode === 'driving' ? 'auto' : mode === 'cycling' ? 'motorcycle' : 'pedestrian';
+
+    if (viaStops.length > 0) {
+      const locations = [
+        {lat: origin.lat, lon: origin.lng, type: 'break' as const},
+        ...viaStops.map((v) => ({lat: v.lat, lon: v.lng, type: 'through' as const})),
+        {lat: dest.lat, lon: dest.lng, type: 'break' as const},
+      ];
+
+      const [trips, corridorJunctions] = await Promise.all([
+        queryValhalla(
+          locations,
+          valhallaCosting,
+          {shortest: true, use_highways: 0.2},
+          1,
+          signal
+        ),
+        corridorPromise,
+      ]);
+
+      const viaNames = viaStops.map((v) => v.name);
+      const normalized = trips
+        .map((t) => convertValhallaTrip(t, mode, viaNames, false))
+        .filter((x): x is NormalizedCandidate => x !== null);
+
+      if (normalized.length > 0) {
+        const finalized = finalizeCandidates(
+          normalized,
+          origin,
+          dest,
+          mode,
+          corridorJunctions,
+          true
+        );
+        void saveRouteToOfflineDb(origin, dest, mode, finalized, viaStops);
+        return {routes: finalized, suggestedViaPlaces: corridorJunctions, fromCache: false};
+      }
+
+      // OSRM fallback for explicit via stops
+      const osrmRes = await fetchOsrmFallback([origin, ...viaStops, dest], mode, signal);
+      if (osrmRes.routes?.length) {
+        const osrmNorm = osrmRes.routes
+          .map((r) => convertOsrmToNormalized(r, mode, osrmRes.usedCarFallback, viaNames, false))
+          .filter((x): x is NormalizedCandidate => x !== null);
+        const finalized = finalizeCandidates(
+          osrmNorm,
+          origin,
+          dest,
+          mode,
+          corridorJunctions,
+          true
+        );
+        void saveRouteToOfflineDb(origin, dest, mode, finalized, viaStops);
+        return {routes: finalized, suggestedViaPlaces: corridorJunctions, fromCache: false};
+      }
+    } else {
+      const locs = [
+        {lat: origin.lat, lon: origin.lng, type: 'break' as const},
+        {lat: dest.lat, lon: dest.lng, type: 'break' as const},
+      ];
+
+      // Parallel Valhalla discovery:
+      // 1) True shortest distance route + 3 alternates across ALL connected drivable roads
+      // 2) Rural/local backroad shortcut avoiding major highway loops (use_highways: 0)
+      // 3) Standard fastest route + 2 alternates
+      // 4) Corridor towns/villages (Overpass + local gazetteer) for readable "via" labels & 1-tap chips
+      const [shortestTrips, backroadTrips, fastestTrips, bikeShortcutTrips, corridorJunctions] =
+        await Promise.all([
+          queryValhalla(locs, valhallaCosting, {shortest: true}, 3, signal),
+          queryValhalla(
+            locs,
+            valhallaCosting,
+            {shortest: true, use_highways: 0.0, use_tolls: 0.0},
+            2,
+            signal
+          ),
+          queryValhalla(locs, valhallaCosting, {shortest: false}, 2, signal),
+          mode === 'cycling'
+            ? queryValhalla(
+                locs,
+                'bicycle',
+                {shortest: true, use_roads: 1.0, use_tracks: 0.9},
+                2,
+                signal
+              )
+            : Promise.resolve([]),
+          corridorPromise,
+        ]);
+
+      const candidates: NormalizedCandidate[] = [];
+      for (const t of shortestTrips) {
+        const c = convertValhallaTrip(t, mode, [], true);
+        if (c) candidates.push(c);
+      }
+      for (const t of backroadTrips) {
+        const c = convertValhallaTrip(t, mode, [], true);
+        if (c) candidates.push(c);
+      }
+      for (const t of bikeShortcutTrips) {
+        const c = convertValhallaTrip(t, mode, [], true);
+        if (c) candidates.push(c);
+      }
+      for (const t of fastestTrips) {
+        const c = convertValhallaTrip(t, mode, [], false);
+        if (c) candidates.push(c);
+      }
+
+      if (candidates.length > 0) {
+        const corridorPool = [...corridorJunctions, ...OFFLINE_GAZETTEER];
+        const finalized = finalizeCandidates(candidates, origin, dest, mode, corridorPool, false);
+        void saveRouteToOfflineDb(origin, dest, mode, finalized, []);
+        return {routes: finalized, suggestedViaPlaces: corridorJunctions, fromCache: false};
+      }
+
+      // OSRM fallback if Valhalla was unavailable
+      const osrmRes = await fetchOsrmFallback([origin, dest], mode, signal);
+      if (osrmRes.routes?.length) {
+        const osrmNorm = osrmRes.routes
+          .map((r) => convertOsrmToNormalized(r, mode, osrmRes.usedCarFallback, [], false))
+          .filter((x): x is NormalizedCandidate => x !== null);
+        const corridorPool = [...corridorJunctions, ...OFFLINE_GAZETTEER];
+        const finalized = finalizeCandidates(osrmNorm, origin, dest, mode, corridorPool, false);
+        void saveRouteToOfflineDb(origin, dest, mode, finalized, []);
+        return {routes: finalized, suggestedViaPlaces: corridorJunctions, fromCache: false};
+      }
+    }
+  }
+
+  // Offline / fallback: IndexedDB cache -> Connected Offline Road Graph -> Direct Bearing
+  const [cached, offlineCorridors] = await Promise.all([
+    getRouteFromOfflineDb(origin, dest, mode, viaStops),
+    fetchCorridorJunctions(origin, dest, signal).catch(() => []),
+  ]);
+
+  if (cached && cached.length > 0) {
+    return {routes: cached, suggestedViaPlaces: offlineCorridors, fromCache: true};
+  }
+
+  const graphRoutes =
+    viaStops.length > 0
+      ? buildOfflineDirectRoute(origin, dest, mode, viaStops)
+      : buildOfflineCorridorRoutes(origin, dest, mode);
+
+  return {routes: graphRoutes, suggestedViaPlaces: offlineCorridors, fromCache: true};
+}
+
+export function formatDistance(meters: number): string {
+  if (meters < 1000) return `${Math.round(meters)} m`;
+  if (meters < 10000) return `${(meters / 1000).toFixed(1)} km`;
+  return `${Math.round(meters / 1000)} km`;
+}
+
+export function formatDuration(seconds: number): string {
+  const mins = Math.round(seconds / 60);
+  if (mins < 1) return '1 min';
+  if (mins < 60) return `${mins} min`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? `${hrs} hr ${rem} min` : `${hrs} hr`;
+}

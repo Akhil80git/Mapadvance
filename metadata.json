@@ -1,0 +1,6 @@
+{
+  "name": "Wayfinder — Offline OpenStreetMap Navigator",
+  "description": "Free offline-ready OpenStreetMap PWA with instant search suggestions, live GPS routing, shortest shortcut detection, and turn-by-turn directions.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
