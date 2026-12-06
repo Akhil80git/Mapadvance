@@ -1,5 +1,12 @@
 import {OFFLINE_GAZETTEER, OFFLINE_ROAD_LINKS} from '../data/offlinePlaces';
-import {LatLng, PlaceResult, RouteAlternative, RouteStep, TravelMode} from '../types/maps';
+import {
+  InspectedRoutePoint,
+  LatLng,
+  PlaceResult,
+  RouteAlternative,
+  RouteStep,
+  TravelMode,
+} from '../types/maps';
 import {getRouteFromOfflineDb, haversineMeters, saveRouteToOfflineDb} from './offlineDb';
 import {fetchCorridorJunctions} from './osmSearch';
 
@@ -920,4 +927,77 @@ export function formatDuration(seconds: number): string {
   const hrs = Math.floor(mins / 60);
   const rem = mins % 60;
   return rem > 0 ? `${hrs} hr ${rem} min` : `${hrs} hr`;
+}
+
+export function measurePointAlongRoute(
+  route: RouteAlternative,
+  tapCoord: LatLng
+): InspectedRoutePoint {
+  const coords = route.coordinates;
+  if (coords.length < 2) {
+    return {
+      routeId: route.id,
+      point: tapCoord,
+      coveredMeters: 0,
+      remainingMeters: route.distanceMeters,
+      remainingSeconds: route.durationSeconds,
+    };
+  }
+
+  let totalPolylineLen = 0;
+  const segLens: number[] = [];
+  for (let i = 0; i < coords.length - 1; i++) {
+    const d = haversineMeters(
+      {lat: coords[i][0], lng: coords[i][1]},
+      {lat: coords[i + 1][0], lng: coords[i + 1][1]}
+    );
+    segLens.push(d);
+    totalPolylineLen += d;
+  }
+
+  const cosLat = Math.cos((tapCoord.lat * Math.PI) / 180) || 1;
+  let bestDist = Infinity;
+  let bestSnapped: LatLng = {lat: coords[0][0], lng: coords[0][1]};
+  let bestCoveredOnLine = 0;
+  let cumDist = 0;
+
+  for (let i = 0; i < coords.length - 1; i++) {
+    const aLat = coords[i][0];
+    const aLng = coords[i][1];
+    const bLat = coords[i + 1][0];
+    const bLng = coords[i + 1][1];
+
+    const vx = (bLng - aLng) * cosLat;
+    const vy = bLat - aLat;
+    const wx = (tapCoord.lng - aLng) * cosLat;
+    const wy = tapCoord.lat - aLat;
+    const len2 = vx * vx + vy * vy;
+    const t = len2 > 0 ? Math.max(0, Math.min(1, (wx * vx + wy * vy) / len2)) : 0;
+
+    const proj: LatLng = {
+      lat: aLat + t * (bLat - aLat),
+      lng: aLng + t * (bLng - aLng),
+    };
+    const d = haversineMeters(tapCoord, proj);
+    if (d < bestDist) {
+      bestDist = d;
+      bestSnapped = proj;
+      bestCoveredOnLine = cumDist + segLens[i] * t;
+    }
+    cumDist += segLens[i];
+  }
+
+  const ratio =
+    totalPolylineLen > 0 ? Math.max(0, Math.min(1, bestCoveredOnLine / totalPolylineLen)) : 0;
+  const coveredMeters = Math.round(route.distanceMeters * ratio);
+  const remainingMeters = Math.max(0, route.distanceMeters - coveredMeters);
+  const remainingSeconds = Math.max(0, Math.round(route.durationSeconds * (1 - ratio)));
+
+  return {
+    routeId: route.id,
+    point: bestSnapped,
+    coveredMeters,
+    remainingMeters,
+    remainingSeconds,
+  };
 }

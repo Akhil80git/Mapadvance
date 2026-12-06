@@ -45,6 +45,7 @@ interface RoutePanelProps {
   onToggleSaveDestination: () => void;
   onStartNavigation: () => void;
   onCacheDestinationArea: () => void;
+  onMinimize: () => void;
   onClose: () => void;
 }
 
@@ -79,6 +80,7 @@ export const RoutePanel: React.FC<RoutePanelProps> = ({
   onToggleSaveDestination,
   onStartNavigation,
   onCacheDestinationArea,
+  onMinimize,
   onClose,
 }) => {
   const [mobileExpanded, setMobileExpanded] = useState(false);
@@ -186,9 +188,19 @@ export const RoutePanel: React.FC<RoutePanelProps> = ({
           </button>
           <button
             type="button"
+            onClick={onMinimize}
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-800 transition"
+            title="Minimize panel to view full map"
+            aria-label="Minimize route panel"
+          >
+            <ChevronDown className="h-5 w-5" />
+          </button>
+          <button
+            type="button"
             onClick={onClose}
             className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition"
             aria-label="Close directions"
+            title="Clear destination"
           >
             <X className="h-4 w-4" />
           </button>
@@ -459,7 +471,7 @@ export const RoutePanel: React.FC<RoutePanelProps> = ({
         <div className="border-t border-slate-100 px-4 py-3 bg-white/95 rounded-b-2xl flex items-center gap-2">
           <button
             type="button"
-            onClick={onStartNavigation}
+            onClick={isNavigationActive ? onMinimize : onStartNavigation}
             className={`min-h-[46px] flex-1 inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold shadow-sm transition active:scale-[0.98] whitespace-nowrap ${
               isNavigationActive
                 ? 'bg-emerald-700 text-white hover:bg-emerald-800'
@@ -469,7 +481,7 @@ export const RoutePanel: React.FC<RoutePanelProps> = ({
             {isNavigationActive ? (
               <>
                 <Sparkles className="h-4 w-4 shrink-0" />
-                <span>Live GPS Active</span>
+                <span>View Full Route Map</span>
               </>
             ) : (
               <>

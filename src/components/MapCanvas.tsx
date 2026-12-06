@@ -1,6 +1,12 @@
 import React, {useEffect, useRef} from 'react';
 import L from 'leaflet';
-import {LatLng, PlaceResult, RouteAlternative, RouteStep} from '../types/maps';
+import {
+  InspectedRoutePoint,
+  LatLng,
+  PlaceResult,
+  RouteAlternative,
+  RouteStep,
+} from '../types/maps';
 
 interface MapCanvasProps {
   center: LatLng;
@@ -14,9 +20,10 @@ interface MapCanvasProps {
   routes: RouteAlternative[];
   selectedRouteId: string | null;
   highlightedStep: RouteStep | null;
+  inspectedPoint: InspectedRoutePoint | null;
   followGps: boolean;
   isNavigationActive: boolean;
-  onSelectRoute: (routeId: string) => void;
+  onSelectRouteAtPoint: (routeId: string, coord: LatLng) => void;
   onMapTap: (coord: LatLng) => void;
   onMapCenterChange: (center: LatLng, zoom: number) => void;
   onUserPanStart: () => void;
@@ -69,9 +76,10 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   routes,
   selectedRouteId,
   highlightedStep,
+  inspectedPoint,
   followGps,
   isNavigationActive,
-  onSelectRoute,
+  onSelectRouteAtPoint,
   onMapTap,
   onMapCenterChange,
   onUserPanStart,
@@ -82,18 +90,21 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
   const pinLayerRef = useRef<L.LayerGroup | null>(null);
   const stepLayerRef = useRef<L.LayerGroup | null>(null);
+  const inspectedLayerRef = useRef<L.LayerGroup | null>(null);
   const lastFittedRouteKeyRef = useRef<string>('');
   const lastViewTriggerRef = useRef<number>(viewTrigger);
 
-  // Keep latest callbacks in refs to avoid re-initializing Leaflet map
+  // Keep latest state/callbacks in refs to avoid re-initializing Leaflet map
+  const hasActiveDestinationRef = useRef<boolean>(Boolean(destination));
+  hasActiveDestinationRef.current = Boolean(destination);
   const onMapTapRef = useRef(onMapTap);
   onMapTapRef.current = onMapTap;
   const onCenterChangeRef = useRef(onMapCenterChange);
   onCenterChangeRef.current = onMapCenterChange;
   const onUserPanStartRef = useRef(onUserPanStart);
   onUserPanStartRef.current = onUserPanStart;
-  const onSelectRouteRef = useRef(onSelectRoute);
-  onSelectRouteRef.current = onSelectRoute;
+  const onSelectRouteAtPointRef = useRef(onSelectRouteAtPoint);
+  onSelectRouteAtPointRef.current = onSelectRouteAtPoint;
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
@@ -134,8 +145,11 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     routeLayerRef.current = L.layerGroup().addTo(map);
     pinLayerRef.current = L.layerGroup().addTo(map);
     stepLayerRef.current = L.layerGroup().addTo(map);
+    inspectedLayerRef.current = L.layerGroup().addTo(map);
 
     map.on('click', (e: L.LeafletMouseEvent) => {
+      // Do NOT overwrite active destination on random background map clicks
+      if (hasActiveDestinationRef.current) return;
       onMapTapRef.current({lat: e.latlng.lat, lng: e.latlng.lng});
     });
 
@@ -297,18 +311,28 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         lineCap: 'round',
         lineJoin: 'round',
       });
-      line.on('click', (e) => {
-        L.DomEvent.stopPropagation(e);
-        onSelectRouteRef.current(r.id);
+      const hitLine = L.polyline(r.coordinates, {
+        color: altColor,
+        weight: 24,
+        opacity: 0.01,
+        lineCap: 'round',
+        lineJoin: 'round',
       });
+      const onTapAlt = (e: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(e);
+        onSelectRouteAtPointRef.current(r.id, {lat: e.latlng.lat, lng: e.latlng.lng});
+      };
+      line.on('click', onTapAlt);
+      hitLine.on('click', onTapAlt);
       line.bindTooltip(
         `${r.label} (${r.viaSummary}): ${Math.round(r.durationSeconds / 60)} min · ${(r.distanceMeters / 1000).toFixed(1)} km`,
         {sticky: true}
       );
       line.addTo(layer);
+      hitLine.addTo(layer);
     }
 
-    // Draw active route casing + bright foreground line
+    // Draw active route casing + bright foreground line + wide touch hitbox
     if (active && active.coordinates.length >= 2) {
       const mainColor =
         active.label === 'Shortest Shortcut' || active.label === 'Local Road Shortcut'
@@ -334,6 +358,21 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         lineJoin: 'round',
       }).addTo(layer);
 
+      const activeHitLine = L.polyline(active.coordinates, {
+        color: mainColor,
+        weight: 24,
+        opacity: 0.01,
+        lineCap: 'round',
+        lineJoin: 'round',
+      }).addTo(layer);
+
+      const onTapActive = (e: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(e);
+        onSelectRouteAtPointRef.current(active.id, {lat: e.latlng.lat, lng: e.latlng.lng});
+      };
+      activeLine.on('click', onTapActive);
+      activeHitLine.on('click', onTapActive);
+
       const fitKey = `${destination?.id ?? ''}|${routes.map((r) => r.id).join(',')}|${isNavigationActive}`;
       if (lastFittedRouteKeyRef.current !== fitKey && !followGps) {
         lastFittedRouteKeyRef.current = fitKey;
@@ -341,16 +380,13 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         if (bounds.isValid()) {
           const isDesktop = window.innerWidth >= 1024;
           map.fitBounds(bounds, {
-            paddingTopLeft: isNavigationActive ? [36, 92] : isDesktop ? [420, 48] : [36, 48],
-            paddingBottomRight: isNavigationActive ? [36, 48] : isDesktop ? [48, 48] : [36, 240],
+            paddingTopLeft: isNavigationActive ? [36, 108] : isDesktop ? [420, 48] : [36, 48],
+            paddingBottomRight: isNavigationActive ? [36, 68] : isDesktop ? [48, 48] : [36, 240],
             maxZoom: 16,
             animate: true,
           });
         }
       }
-
-      // Prevent unused variable warning while keeping activeLine interactive
-      activeLine.on('click', (e) => L.DomEvent.stopPropagation(e));
     }
   }, [routes, selectedRouteId, destination, followGps, isNavigationActive]);
 
@@ -376,6 +412,34 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
 
     map.setView(highlightedStep.location, Math.max(map.getZoom(), 16), {animate: true});
   }, [highlightedStep]);
+
+  // Render marker at inspected point along a tapped route
+  useEffect(() => {
+    const layer = inspectedLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+
+    if (!inspectedPoint) return;
+
+    const ptIcon = L.divIcon({
+      className: 'inspected-route-point',
+      iconSize: [22, 22],
+      iconAnchor: [11, 11],
+      html: `<div style="width:22px;height:22px;border-radius:9999px;background:#d97706;border:3px solid #ffffff;box-shadow:0 2px 8px rgba(15,23,42,0.4);"></div>`,
+    });
+
+    const remText =
+      inspectedPoint.remainingMeters < 1000
+        ? `${Math.round(inspectedPoint.remainingMeters)} m left`
+        : `${(inspectedPoint.remainingMeters / 1000).toFixed(1)} km left`;
+
+    L.marker([inspectedPoint.point.lat, inspectedPoint.point.lng], {
+      icon: ptIcon,
+      zIndexOffset: 1010,
+    })
+      .bindTooltip(remText, {permanent: true, direction: 'top', offset: [0, -10]})
+      .addTo(layer);
+  }, [inspectedPoint]);
 
   return <div ref={containerRef} className="h-full w-full z-0" />;
 };

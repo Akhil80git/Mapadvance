@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {LocateFixed, WifiOff} from 'lucide-react';
+import {ChevronUp, LocateFixed, WifiOff} from 'lucide-react';
 import {MapCanvas} from './components/MapCanvas';
 import {NavigationHUD} from './components/NavigationHUD';
 import {OfflineManagerModal} from './components/OfflineManagerModal';
@@ -7,10 +7,17 @@ import {RoutePanel} from './components/RoutePanel';
 import {TopSearchBar} from './components/TopSearchBar';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {savePlaceToOfflineDb, toggleSavedPlace} from './services/offlineDb';
-import {calculateFreeOsmRoutes} from './services/osmRouting';
+import {calculateFreeOsmRoutes, measurePointAlongRoute} from './services/osmRouting';
 import {reverseGeocodePlace} from './services/osmSearch';
 import {getOfflineTileStats} from './services/tileCacher';
-import {LatLng, PlaceResult, RouteAlternative, RouteStep, TravelMode} from './types/maps';
+import {
+  InspectedRoutePoint,
+  LatLng,
+  PlaceResult,
+  RouteAlternative,
+  RouteStep,
+  TravelMode,
+} from './types/maps';
 
 const LAST_LOC_STORAGE_KEY = 'wayfinder_last_gps_v1';
 const MADHYA_PRADESH_CENTER: LatLng = {lat: 23.4733, lng: 77.9479};
@@ -56,7 +63,9 @@ export default function App() {
   const [isRouting, setIsRouting] = useState(false);
   const [routesFromCache, setRoutesFromCache] = useState(false);
   const [highlightedStep, setHighlightedStep] = useState<RouteStep | null>(null);
+  const [inspectedPoint, setInspectedPoint] = useState<InspectedRoutePoint | null>(null);
   const [isNavigationActive, setIsNavigationActive] = useState(false);
+  const [isRouteDrawerOpen, setIsRouteDrawerOpen] = useState(true);
 
   const [isOfflineModalOpen, setIsOfflineModalOpen] = useState(false);
   const [offlineTargetCenter, setOfflineTargetCenter] = useState<LatLng>(loadInitialCenter);
@@ -122,7 +131,9 @@ export default function App() {
       setSuggestedViaPlaces([]);
       setSelectedRouteId(null);
       setHighlightedStep(null);
+      setInspectedPoint(null);
       setIsNavigationActive(false);
+      setIsRouteDrawerOpen(true);
       return;
     }
 
@@ -176,6 +187,9 @@ export default function App() {
     setDestination(place);
     setViaStops([]);
     setHighlightedStep(null);
+    setInspectedPoint(null);
+    setIsNavigationActive(false);
+    setIsRouteDrawerOpen(true);
     setFollowGps(false);
   }, []);
 
@@ -186,17 +200,36 @@ export default function App() {
     setRoutes([]);
     setSelectedRouteId(null);
     setHighlightedStep(null);
+    setInspectedPoint(null);
     setIsNavigationActive(false);
+    setIsRouteDrawerOpen(true);
   }, []);
 
   const handleMapTap = useCallback(async (coord: LatLng) => {
+    // Only drop a destination pin when no destination is currently active
+    if (destination) return;
     const place = await reverseGeocodePlace(coord);
     setSearchQuery(place.name);
     setDestination(place);
     setViaStops([]);
     setHighlightedStep(null);
+    setInspectedPoint(null);
+    setIsNavigationActive(false);
+    setIsRouteDrawerOpen(true);
     setFollowGps(false);
-  }, []);
+  }, [destination]);
+
+  const handleSelectRouteAtPoint = useCallback(
+    (routeId: string, coord: LatLng) => {
+      setSelectedRouteId(routeId);
+      setHighlightedStep(null);
+      const targetRoute = routes.find((r) => r.id === routeId);
+      if (targetRoute) {
+        setInspectedPoint(measurePointAlongRoute(targetRoute, coord));
+      }
+    },
+    [routes]
+  );
 
   const handleRecenterGps = useCallback(() => {
     if (userLocation) {
@@ -268,12 +301,10 @@ export default function App() {
           routes={routes}
           selectedRouteId={selectedRouteId}
           highlightedStep={highlightedStep}
+          inspectedPoint={inspectedPoint}
           followGps={followGps}
           isNavigationActive={isNavigationActive}
-          onSelectRoute={(id) => {
-            setSelectedRouteId(id);
-            setHighlightedStep(null);
-          }}
+          onSelectRouteAtPoint={handleSelectRouteAtPoint}
           onMapTap={handleMapTap}
           onMapCenterChange={(c) => setMapCenter(c)}
           onUserPanStart={() => setFollowGps(false)}
@@ -288,19 +319,23 @@ export default function App() {
         )}
 
         {/* Quiet GPS Hint when permission denied */}
-        {gpsNotice && isOnline && !isNavigationActive && (
+        {gpsNotice && isOnline && !isNavigationActive && !inspectedPoint && (
           <div className="fixed top-[70px] left-1/2 -translate-x-1/2 z-[930] rounded-xl bg-slate-900/90 backdrop-blur-sm px-3.5 py-2 text-xs font-medium text-white shadow-md whitespace-nowrap">
             {gpsNotice}
           </div>
         )}
 
-        {/* Active Live Turn-by-Turn HUD */}
-        {isNavigationActive && activeRoute && (
+        {/* Top Nav HUD: Active Route + Tapped Route Point Distance */}
+        {activeRoute && (isNavigationActive || inspectedPoint) && (
           <NavigationHUD
             route={activeRoute}
             userLocation={userLocation}
+            inspectedPoint={inspectedPoint}
+            isNavigationActive={isNavigationActive}
+            onClearInspectedPoint={() => setInspectedPoint(null)}
             onStopNavigation={() => {
               setIsNavigationActive(false);
+              setIsRouteDrawerOpen(true);
               setFollowGps(false);
             }}
           />
@@ -311,7 +346,7 @@ export default function App() {
           type="button"
           onClick={handleRecenterGps}
           className={`fixed right-3.5 z-[880] flex h-12 w-12 items-center justify-center rounded-2xl border shadow-lg transition-all active:scale-95 ${
-            destination && !isNavigationActive ? 'bottom-[50dvh] lg:bottom-6' : 'bottom-6'
+            destination && isRouteDrawerOpen ? 'bottom-[50dvh] lg:bottom-6' : 'bottom-6'
           } ${
             followGps
               ? 'bg-blue-700 border-blue-700 text-white'
@@ -323,8 +358,21 @@ export default function App() {
           <LocateFixed className="h-5 w-5" />
         </button>
 
-        {/* Route & Shortcut Panel (hidden once Start Route is active so full route shows cleanly) */}
-        {destination && !isNavigationActive && (
+        {/* Bottom Drawer Toggle Icon when RoutePanel is minimized/hidden */}
+        {destination && !isRouteDrawerOpen && (
+          <button
+            type="button"
+            onClick={() => setIsRouteDrawerOpen(true)}
+            className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[890] min-h-[44px] inline-flex items-center gap-2 rounded-2xl bg-slate-900/95 px-4 py-2.5 text-xs font-bold text-white shadow-xl border border-slate-700/80 backdrop-blur-md hover:bg-slate-800 active:scale-[0.98] transition whitespace-nowrap"
+            aria-label="Open routes and shortcuts drawer"
+          >
+            <ChevronUp className="h-4 w-4 text-emerald-300 shrink-0" />
+            <span>Routes & Details</span>
+          </button>
+        )}
+
+        {/* Route & Shortcut Panel */}
+        {destination && isRouteDrawerOpen && (
           <RoutePanel
             destination={destination}
             userLocation={userLocation}
@@ -340,30 +388,38 @@ export default function App() {
             onSelectRoute={(id) => {
               setSelectedRouteId(id);
               setHighlightedStep(null);
+              setInspectedPoint(null);
             }}
-            onChangeTravelMode={setTravelMode}
+            onChangeTravelMode={(m) => {
+              setTravelMode(m);
+              setInspectedPoint(null);
+            }}
             onSelectStep={(step) => {
               setFollowGps(false);
               setHighlightedStep(step);
             }}
             onAddViaStop={(place) => {
+              setInspectedPoint(null);
               setViaStops((prev) =>
                 prev.some((p) => p.id === place.id) ? prev : [...prev, place]
               );
             }}
             onRemoveViaStop={(placeId) => {
+              setInspectedPoint(null);
               setViaStops((prev) => prev.filter((p) => p.id !== placeId));
             }}
             onToggleSaveDestination={() => void handleToggleSavePlace(destination)}
             onStartNavigation={() => {
               setFollowGps(false);
               setIsNavigationActive(true);
+              setIsRouteDrawerOpen(false);
             }}
             onCacheDestinationArea={() => {
               setOfflineTargetCenter({lat: destination.lat, lng: destination.lng});
               setOfflineTargetLabel(destination.name);
               setIsOfflineModalOpen(true);
             }}
+            onMinimize={() => setIsRouteDrawerOpen(false)}
             onClose={handleClearDestination}
           />
         )}

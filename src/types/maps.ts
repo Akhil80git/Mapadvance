@@ -59,3 +59,12 @@ export interface OfflineRegion {
   tileCount: number;
   savedAt: number;
 }
+
+export interface InspectedRoutePoint {
+  routeId: string;
+  point: LatLng;
+  coveredMeters: number;
+  remainingMeters: number;
+  remainingSeconds: number;
+}
+
