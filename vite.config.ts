@@ -52,17 +52,19 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json}'],
+          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           runtimeCaching: [
             {
-              urlPattern: /^https:\/\/([a-c]\.)?tile\.openstreetmap\.org\/.*/i,
+              urlPattern:
+                /^https:\/\/(([a-c]\.)?tile\.openstreetmap\.(org|de)|([a-c]\.)?tile\.openstreetmap\.fr|([a-d]\.)?basemaps\.cartocdn\.com|([a-c]\.)?tile\.opentopomap\.org|server\.arcgisonline\.com)\/.*/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'osm-tiles-offline',
+                cacheName: 'wayfinder-tiles-v2',
                 expiration: {
-                  maxEntries: 3500,
-                  maxAgeSeconds: 60 * 60 * 24 * 45, // 45 days
+                  maxEntries: 8000,
+                  maxAgeSeconds: 60 * 60 * 24 * 60, // 60 days
                 },
                 cacheableResponse: {
                   statuses: [0, 200],
@@ -98,7 +100,8 @@ export default defineConfig(() => {
               },
             },
             {
-              urlPattern: /^https:\/\/(photon\.komoot\.io|nominatim\.openstreetmap\.org|router\.project-osrm\.org|routing\.openstreetmap\.de|overpass-api\.de)\/.*/i,
+              urlPattern:
+                /^https:\/\/(photon\.komoot\.io|nominatim\.openstreetmap\.org|router\.project-osrm\.org|routing\.openstreetmap\.de|valhalla1\.openstreetmap\.de|overpass-api\.de)\/.*/i,
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'osm-api-cache',
@@ -115,10 +118,37 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
+      // In Vite dev mode, automatically clean up any stale /dev-sw.js worker
+      // that could serve mismatched cached HTML/modules and cause a white screen.
+      {
+        name: 'dev-sw-self-cleanup',
+        apply: 'serve',
+        configureServer(server) {
+          server.middlewares.use('/dev-sw.js', (_req, res) => {
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-store');
+            res.end(`
+              self.addEventListener('install', () => self.skipWaiting());
+              self.addEventListener('activate', async () => {
+                try {
+                  const keys = await caches.keys();
+                  await Promise.all(keys.map((k) => caches.delete(k)));
+                } catch {}
+                try {
+                  await self.registration.unregister();
+                  const clients = await self.clients.matchAll({ type: 'window' });
+                  for (const client of clients) {
+                    client.navigate(client.url);
+                  }
+                } catch {}
+              });
+            `);
+          });
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

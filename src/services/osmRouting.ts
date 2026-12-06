@@ -896,7 +896,7 @@ export async function calculateFreeOsmRoutes(
     }
   }
 
-  // Offline / fallback: IndexedDB cache -> Connected Offline Road Graph -> Direct Bearing
+  // Offline / fallback: IndexedDB cache -> Satna Real Road Graph -> National Corridor Graph -> Direct Bearing
   const [cached, offlineCorridors] = await Promise.all([
     getRouteFromOfflineDb(origin, dest, mode, viaStops),
     fetchCorridorJunctions(origin, dest, signal).catch(() => []),
@@ -906,12 +906,43 @@ export async function calculateFreeOsmRoutes(
     return {routes: cached, suggestedViaPlaces: offlineCorridors, fromCache: true};
   }
 
+  const {isInsideSatnaRegion, routeOfflineSatnaRoadGraph, getSatnaPackPlaces} = await import(
+    './satnaOfflinePack'
+  );
+
+  let enrichedCorridors = offlineCorridors;
+  if (enrichedCorridors.length < 4 && isInsideSatnaRegion(origin) && isInsideSatnaRegion(dest)) {
+    const satnaPlaces = await getSatnaPackPlaces();
+    const midLat = (origin.lat + dest.lat) / 2;
+    const midLng = (origin.lng + dest.lng) / 2;
+    const span = haversineMeters(origin, dest);
+    const nearbyCorridors = satnaPlaces
+      .filter(
+        (p) =>
+          (p.category === 'Town' || p.category === 'City' || p.category === 'Village' || p.category === 'Station') &&
+          haversineMeters({lat: midLat, lng: midLng}, p) <= Math.max(15000, span * 0.75) &&
+          haversineMeters(origin, p) > 1500 &&
+          haversineMeters(dest, p) > 1500
+      )
+      .slice(0, 6);
+    if (nearbyCorridors.length > 0) {
+      enrichedCorridors = [...offlineCorridors, ...nearbyCorridors].slice(0, 8);
+    }
+  }
+
+  if (isInsideSatnaRegion(origin) && isInsideSatnaRegion(dest)) {
+    const satnaRoutes = await routeOfflineSatnaRoadGraph(origin, dest, mode, viaStops);
+    if (satnaRoutes && satnaRoutes.length > 0) {
+      return {routes: satnaRoutes, suggestedViaPlaces: enrichedCorridors, fromCache: true};
+    }
+  }
+
   const graphRoutes =
     viaStops.length > 0
       ? buildOfflineDirectRoute(origin, dest, mode, viaStops)
       : buildOfflineCorridorRoutes(origin, dest, mode);
 
-  return {routes: graphRoutes, suggestedViaPlaces: offlineCorridors, fromCache: true};
+  return {routes: graphRoutes, suggestedViaPlaces: enrichedCorridors, fromCache: true};
 }
 
 export function formatDistance(meters: number): string {

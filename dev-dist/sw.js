@@ -78,16 +78,16 @@ define(['./workbox-5d155c7a'], (function (workbox) { 'use strict';
    */
   workbox.precacheAndRoute([{
     "url": "index.html",
-    "revision": "0.t8c10kjbv2g"
+    "revision": "0.njp0f6c7tvg"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html"), {
     allowlist: [/^\/$/]
   }));
-  workbox.registerRoute(/^https:\/\/([a-c]\.)?tile\.openstreetmap\.org\/.*/i, new workbox.CacheFirst({
-    "cacheName": "osm-tiles-offline",
+  workbox.registerRoute(/^https:\/\/(([a-c]\.)?tile\.openstreetmap\.(org|de)|([a-c]\.)?tile\.openstreetmap\.fr|([a-d]\.)?basemaps\.cartocdn\.com|([a-c]\.)?tile\.opentopomap\.org|server\.arcgisonline\.com)\/.*/i, new workbox.CacheFirst({
+    "cacheName": "wayfinder-tiles-v2",
     plugins: [new workbox.ExpirationPlugin({
-      maxEntries: 3500,
+      maxEntries: 4000,
       maxAgeSeconds: 3888000
     }), new workbox.CacheableResponsePlugin({
       statuses: [0, 200]
@@ -111,7 +111,7 @@ define(['./workbox-5d155c7a'], (function (workbox) { 'use strict';
       statuses: [0, 200]
     })]
   }), 'GET');
-  workbox.registerRoute(/^https:\/\/(photon\.komoot\.io|nominatim\.openstreetmap\.org|router\.project-osrm\.org|routing\.openstreetmap\.de|overpass-api\.de)\/.*/i, new workbox.NetworkFirst({
+  workbox.registerRoute(/^https:\/\/(photon\.komoot\.io|nominatim\.openstreetmap\.org|router\.project-osrm\.org|routing\.openstreetmap\.de|valhalla1\.openstreetmap\.de|overpass-api\.de)\/.*/i, new workbox.NetworkFirst({
     "cacheName": "osm-api-cache",
     "networkTimeoutSeconds": 4,
     plugins: [new workbox.ExpirationPlugin({

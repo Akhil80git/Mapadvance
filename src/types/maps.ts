@@ -5,6 +5,8 @@ export interface LatLng {
 
 export type TravelMode = 'driving' | 'cycling' | 'walking';
 
+export type MapThemeStyle = 'vibrant' | 'osm' | 'terrain' | 'satellite';
+
 export interface PlaceResult {
   id: string;
   name: string;

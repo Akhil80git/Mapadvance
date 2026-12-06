@@ -129,9 +129,13 @@ export async function searchOfflinePlaces(
   userLocation?: LatLng | null
 ): Promise<PlaceResult[]> {
   const q = query.trim().toLowerCase();
-  const stored = await getAllStoredPlaces();
+  const {getSatnaPackPlaces} = await import('./satnaOfflinePack');
+  const [stored, satnaPlaces] = await Promise.all([
+    getAllStoredPlaces(),
+    getSatnaPackPlaces(),
+  ]);
 
-  // Deduplicate stored + built-in gazetteer
+  // Deduplicate stored + built-in gazetteer + Satna & Border Districts regional pack
   const map = new Map<string, PlaceResult>();
   for (const item of stored) {
     map.set(item.id, {...item, source: item.source === 'osm' ? 'cached' : item.source});
@@ -141,25 +145,38 @@ export async function searchOfflinePlaces(
       map.set(gz.id, gz);
     }
   }
+  for (const sp of satnaPlaces) {
+    if (!map.has(sp.id)) {
+      map.set(sp.id, sp);
+    }
+  }
 
   const all = Array.from(map.values());
   if (!q) {
-    // Return saved places first, then recent searches, then Madhya Pradesh & India gazetteer
+    // Return saved places first, then recent searches, then nearby Satna/MP/India places
     return all
       .sort((a, b) => {
         if (Boolean(a.saved) !== Boolean(b.saved)) return a.saved ? -1 : 1;
         if ((a.timestamp ?? 0) !== (b.timestamp ?? 0)) {
           return (b.timestamp ?? 0) - (a.timestamp ?? 0);
         }
-        const aMp = a.subtitle.toLowerCase().includes('madhya pradesh') ? 1 : 0;
-        const bMp = b.subtitle.toLowerCase().includes('madhya pradesh') ? 1 : 0;
+        const aMp =
+          a.subtitle.toLowerCase().includes('satna') ||
+          a.subtitle.toLowerCase().includes('madhya pradesh')
+            ? 1
+            : 0;
+        const bMp =
+          b.subtitle.toLowerCase().includes('satna') ||
+          b.subtitle.toLowerCase().includes('madhya pradesh')
+            ? 1
+            : 0;
         if (aMp !== bMp) return bMp - aMp;
         if (userLocation) {
           return haversineMeters(userLocation, a) - haversineMeters(userLocation, b);
         }
         return 0;
       })
-      .slice(0, 8);
+      .slice(0, 10);
   }
 
   // Coordinate direct match e.g. "23.2599, 77.4126"
