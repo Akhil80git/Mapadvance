@@ -48,13 +48,24 @@ export const OfflineManagerModal: React.FC<OfflineManagerModalProps> = ({
   const [downloadKind, setDownloadKind] = useState<'area' | 'satna' | null>(null);
   const [includeSatellite, setIncludeSatellite] = useState(true);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [packStats, setPackStats] = useState<{
+    isCachedOffline: boolean;
+    placeCount: number;
+    roadCount: number;
+  }>({isCachedOffline: false, placeCount: 3481, roadCount: 115063});
   const abortRef = useRef<AbortController | null>(null);
 
   const satnaTileCount = buildSatnaRegionTileUrls(includeSatellite).length;
-  const satnaEstimatedMb = Math.round((satnaTileCount * 16) / 1024);
+  const satnaEstimatedMb = Math.round((satnaTileCount * 16) / 1024) + 12;
 
   const refreshData = async () => {
-    const [rList, stats] = await Promise.all([listOfflineRegions(), getOfflineTileStats()]);
+    const [{getPackCacheStatus}, rList, stats] = await Promise.all([
+      import('../services/satnaOfflinePack'),
+      listOfflineRegions(),
+      getOfflineTileStats(),
+    ]);
+    const pStatus = await getPackCacheStatus();
+    setPackStats(pStatus);
     setRegions(rList);
     setTileStats(stats);
     onStatsUpdated(stats.tileCount);
@@ -105,7 +116,7 @@ export const OfflineManagerModal: React.FC<OfflineManagerModalProps> = ({
   const handleDownloadSatnaFullPack = async () => {
     if (!isOnline) {
       setStatusMessage(
-        'Villages, roads & offline vector map are already active; connect to internet once to save Satellite & Street raster tiles.'
+        'All villages, tehsils & 115,063 roads are already available offline; connect once to cache visual Satellite/Street raster tiles.'
       );
       return;
     }
@@ -121,7 +132,7 @@ export const OfflineManagerModal: React.FC<OfflineManagerModalProps> = ({
         includeSatellite
       );
       setStatusMessage(
-        `Satna & Border Districts offline pack ready (${saved.tileCount.toLocaleString()} map tiles saved).`
+        `Satna, Maihar & Panna offline pack ready (${saved.tileCount.toLocaleString()} map tiles + ${packStats.roadCount.toLocaleString()} road links saved).`
       );
       await refreshData();
     } catch {
@@ -187,25 +198,28 @@ export const OfflineManagerModal: React.FC<OfflineManagerModalProps> = ({
             <div className="rounded-xl border border-emerald-100 bg-gradient-to-br from-emerald-50/75 to-teal-50/60 p-3.5">
               <div className="text-xs font-medium text-emerald-700">Offline Storage</div>
               <div className="mt-1 font-mono-nums text-xl font-bold text-slate-900">
-                {tileStats.estimatedMb.toFixed(1)} MB
+                {(tileStats.estimatedMb + (packStats.isCachedOffline ? 12.3 : 0)).toFixed(1)} MB
               </div>
             </div>
           </div>
 
-          {/* Dedicated Satna + Border Districts Full Offline Pack */}
+          {/* Dedicated Satna (All Tehsils) + Maihar + Panna Full Offline Pack */}
           <div className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50/80 via-white to-emerald-50/70 p-4 space-y-3 shadow-xs">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <div className="flex items-center gap-1.5 font-display text-sm font-extrabold text-indigo-950">
                   <Database className="h-4 w-4 text-indigo-600 shrink-0" />
-                  <span>Satna District + Border Districts Pack</span>
+                  <span>Satna, Maihar & Panna (All Tehsils & Villages)</span>
                 </div>
                 <p className="mt-1 text-xs text-slate-600 leading-relaxed">
-                  Covers Satna, Maihar, Nagod, Unchehara, Amarpatan, Rampur Baghelan, Chitrakoot,
-                  Rewa, Panna & Katni borders.
+                  Covers all Satna tehsils (Nagod 370+ villages, Unchehara, Satna, Rampur Baghelan,
+                  Kotar, Birsinghpur, Majhgawan, Chitrakoot), Maihar (Maihar, Amarpatan, Ramnagar)
+                  & Panna (Panna, Devendranagar, Ajaygarh, Gunnor, Amanganj, Pawai, Shahnagar).
                 </p>
                 <div className="mt-1.5 font-mono-nums text-[11px] font-bold text-emerald-700">
-                  2,963 Villages & Stations + 4,561 Road Links · Preloaded Offline
+                  {packStats.placeCount.toLocaleString()} Villages & Hubs ·{' '}
+                  {packStats.roadCount.toLocaleString()} Village & Highway Roads{' '}
+                  {packStats.isCachedOffline ? '· Saved Offline ✓' : ''}
                 </div>
               </div>
             </div>

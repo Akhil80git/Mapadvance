@@ -235,32 +235,40 @@ function drawOfflineVectorTile(
     }
   }
 
-  // Draw detailed 4,561-edge Satna + Border Districts vector roads
+  // Draw detailed 115,063-segment Satna + Nagod + Maihar + Panna vector roads via O(1) spatial grid lookup
   if (vectorData && z >= 8) {
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    const drawnRoads: VectorRenderData['roads'] = [];
-
-    for (const road of vectorData.roads) {
-      if (
-        road.maxLat < south - latMargin ||
-        road.minLat > north + latMargin ||
-        road.maxLng < west - lngMargin ||
-        road.minLng > east + lngMargin
-      ) {
-        continue;
-      }
-      // At low zoom (< 11), only draw main trunks/highways
-      if (z < 11 && road.penalty > 1.15) continue;
-      drawnRoads.push(road);
-    }
+    const boxRoads = vectorData.queryRoadsInBounds(
+      south - latMargin,
+      west - lngMargin,
+      north + latMargin,
+      east + lngMargin
+    );
+    const drawnRoads =
+      z < 11
+        ? boxRoads.filter((r) => r.penalty <= 1.15)
+        : z < 13
+        ? boxRoads.filter((r) => r.penalty <= 1.25)
+        : boxRoads;
 
     if (!hasRasterBackdrop || z >= 14) {
       const alpha = hasRasterBackdrop ? 0.55 : 0.95;
       for (const road of drawnRoads) {
         const isTrunk = road.penalty <= 1.02;
         const isPrimary = road.penalty <= 1.12;
-        const baseW = isTrunk ? (z >= 13 ? 5.5 : 3.2) : isPrimary ? (z >= 13 ? 4 : 2.4) : 2.2;
+        const isTertiary = road.penalty <= 1.25;
+        const baseW = isTrunk
+          ? z >= 13
+            ? 5.5
+            : 3.2
+          : isPrimary
+          ? z >= 13
+            ? 4
+            : 2.4
+          : isTertiary
+          ? 2.2
+          : 1.5;
 
         ctx.beginPath();
         road.points.forEach(([lat, lng], idx) => {
@@ -270,7 +278,7 @@ function drawOfflineVectorTile(
         });
 
         ctx.strokeStyle = isSat ? `rgba(15, 23, 42, ${alpha})` : `rgba(255, 255, 255, ${alpha})`;
-        ctx.lineWidth = baseW + 2;
+        ctx.lineWidth = baseW + 1.8;
         ctx.stroke();
 
         ctx.strokeStyle = isTrunk
@@ -281,20 +289,36 @@ function drawOfflineVectorTile(
           ? isSat
             ? `rgba(56, 189, 248, ${alpha})`
             : `rgba(250, 204, 21, ${alpha})`
+          : isTertiary
+          ? isSat
+            ? `rgba(148, 163, 184, ${alpha})`
+            : `rgba(100, 116, 139, ${alpha * 0.72})`
           : isSat
-          ? `rgba(148, 163, 184, ${alpha})`
-          : `rgba(100, 116, 139, ${alpha * 0.65})`;
+          ? `rgba(148, 163, 184, ${alpha * 0.65})`
+          : `rgba(148, 163, 184, ${alpha * 0.75})`;
         ctx.lineWidth = baseW;
         ctx.stroke();
       }
     }
   }
 
-  // Draw crisp place markers & labels when no raster tile exists (or zoomed deeply offline)
+  // Draw crisp place markers & village/town labels when no raster tile exists
   if (!hasRasterBackdrop) {
-    const labelPool: PlaceResult[] = [...OFFLINE_GAZETTEER];
+    const labelPool: PlaceResult[] = OFFLINE_GAZETTEER.filter(
+      (p) =>
+        p.lat >= south - 0.01 &&
+        p.lat <= north + 0.01 &&
+        p.lng >= west - 0.01 &&
+        p.lng <= east + 0.01
+    );
     if (vectorData && z >= 10) {
-      for (const p of vectorData.places) {
+      const localPlaces = vectorData.queryPlacesInBounds(
+        south - 0.01,
+        west - 0.01,
+        north + 0.01,
+        east + 0.01
+      );
+      for (const p of localPlaces) {
         const cat = p.category.toLowerCase();
         if (z < 12 && cat !== 'city' && cat !== 'town') continue;
         labelPool.push(p);
@@ -307,14 +331,6 @@ function drawOfflineVectorTile(
 
     for (const p of labelPool) {
       if (drawnCount >= 14) break;
-      if (
-        p.lat < south - 0.01 ||
-        p.lat > north + 0.01 ||
-        p.lng < west - 0.01 ||
-        p.lng > east + 0.01
-      ) {
-        continue;
-      }
       const [px, py] = projectToTilePx(p.lat, p.lng, coords);
       if (px < 14 || px > 242 || py < 16 || py > 248) continue;
 

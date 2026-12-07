@@ -137,46 +137,58 @@ export function buildAreaTileUrls(
   return Array.from(urlSet);
 }
 
-// Covers Satna District + Maihar + Border Districts (Rewa, Panna, Katni, Chitrakoot)
+// Covers ALL of Satna District (8+ tehsils incl. Nagod), Maihar District, and Panna District
 export function buildSatnaRegionTileUrls(includeSatellite = false): string[] {
   const urlSet = new Set<string>();
   const overviewStyles: MapThemeStyle[] = includeSatellite
     ? ['vibrant', 'osm', 'satellite']
     : ['vibrant', 'osm'];
 
-  // 1. Full Satna + Maihar + Border Districts overview & village roads (Zoom 9 to 12/13)
-  addTileRect(urlSet, 23.88, 80.10, 25.24, 81.48, [9, 10, 11, 12], overviewStyles);
+  // 1. Full Satna + Maihar + Panna Districts overview & rural roads (Zoom 9 to 12/13)
+  addTileRect(urlSet, 23.72, 79.62, 25.30, 81.50, [9, 10, 11, 12], overviewStyles);
   addTileRect(
     urlSet,
-    23.88,
-    80.10,
-    25.24,
-    81.48,
+    23.72,
+    79.62,
+    25.30,
+    81.50,
     [13],
     includeSatellite ? ['vibrant', 'satellite'] : ['vibrant']
   );
 
-  // 2. High-detail Zoom 14 street tiles around every Satna & border district hub
+  // 2. High-detail Zoom 14 street tiles around EVERY tehsil & hub of Satna, Maihar & Panna
   const hubs: LatLng[] = [
-    {lat: 24.6005, lng: 80.8322}, // Satna City & Junction
-    {lat: 24.2650, lng: 80.7570}, // Maihar & Sharda Temple
+    // Satna District Tehsils
+    {lat: 24.6005, lng: 80.8322}, // Satna City / Raghurajnagar
+    {lat: 24.5700, lng: 80.5900}, // Nagod (300+ villages)
     {lat: 24.3820, lng: 80.7850}, // Unchehara
-    {lat: 24.5700, lng: 80.5900}, // Nagod
-    {lat: 24.3160, lng: 80.9850}, // Amarpatan
     {lat: 24.5380, lng: 81.0550}, // Rampur Baghelan
-    {lat: 24.7560, lng: 80.9710}, // Jaitwara & Birsinghpur
-    {lat: 24.9150, lng: 80.8150}, // Majhgawan / Chitrakoot Road
-    {lat: 25.1780, lng: 80.8650}, // Chitrakoot Dham (Satna/UP Border)
+    {lat: 24.7560, lng: 80.9710}, // Kotar & Jaitwara
+    {lat: 24.8050, lng: 80.9600}, // Birsinghpur
+    {lat: 24.9150, lng: 80.8150}, // Majhgawan
+    {lat: 25.1780, lng: 80.8650}, // Chitrakoot Dham
     {lat: 24.7500, lng: 80.6650}, // Kothi
+    // Maihar District Tehsils
+    {lat: 24.2650, lng: 80.7570}, // Maihar & Sharda Mandir
+    {lat: 24.3160, lng: 80.9850}, // Amarpatan
+    {lat: 24.2050, lng: 81.2050}, // Ramnagar
     {lat: 24.3550, lng: 80.6050}, // Surdaha & Parsmaniya Corridor
-    {lat: 24.5362, lng: 81.3037}, // Rewa (Border District)
-    {lat: 24.7215, lng: 80.1880}, // Panna (Border District)
-    {lat: 23.8343, lng: 80.3917}, // Katni Border / Barhi / Kymore
+    // Panna District Tehsils
+    {lat: 24.7215, lng: 80.1880}, // Panna
+    {lat: 24.6550, lng: 80.3750}, // Devendranagar
+    {lat: 24.9020, lng: 80.2650}, // Ajaygarh
+    {lat: 24.4750, lng: 80.2850}, // Gunnor
+    {lat: 24.4350, lng: 79.9050}, // Amanganj
+    {lat: 24.2680, lng: 80.1650}, // Pawai
+    {lat: 23.9880, lng: 80.1850}, // Shahnagar
+    // Border links
+    {lat: 24.5362, lng: 81.3037}, // Rewa Border
+    {lat: 23.8343, lng: 80.3917}, // Katni Border
   ];
 
   for (const h of hubs) {
-    const dLat = 5.5 / 111;
-    const dLng = 5.5 / (111 * 0.91);
+    const dLat = 4.2 / 111;
+    const dLng = 4.2 / (111 * 0.91);
     addTileRect(
       urlSet,
       h.lat - dLat,
@@ -286,13 +298,21 @@ export async function downloadSatnaRegionPackTilesOffline(
   signal?: AbortSignal,
   includeSatellite = false
 ): Promise<OfflineRegion> {
+  // Ensure the full 12.28 MB village + road graph JSON pack is stored in CacheStorage too
+  try {
+    const {loadSatnaRegionPack} = await import('./satnaOfflinePack');
+    await loadSatnaRegionPack(true);
+  } catch {
+    // Best-effort refresh
+  }
+
   const urls = buildSatnaRegionTileUrls(includeSatellite);
   const {total, failed} = await cacheUrlList(urls, onProgress, signal);
 
   const region: OfflineRegion = {
-    id: 'satna-border-districts-full-pack',
-    name: 'Satna + Border Districts (Maihar, Rewa, Panna, Katni, Chitrakoot)',
-    center: {lat: 24.6005, lng: 80.8322},
+    id: 'satna-panna-maihar-full-pack',
+    name: 'Satna (All Tehsils & Nagod) + Maihar + Panna Offline Pack',
+    center: {lat: 24.5700, lng: 80.5900},
     zoomMin: 9,
     zoomMax: 14,
     tileCount: total - failed,
