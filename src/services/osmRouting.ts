@@ -2,6 +2,7 @@ import {OFFLINE_GAZETTEER, OFFLINE_ROAD_LINKS} from '../data/offlinePlaces';
 import {
   InspectedRoutePoint,
   LatLng,
+  LiveNavigationProgress,
   PlaceResult,
   RouteAlternative,
   RouteStep,
@@ -1153,3 +1154,243 @@ export function measurePointAlongRoute(
     remainingSeconds,
   };
 }
+
+function inferModifierFromPolyline(
+  coords: [number, number][],
+  stepCoord: [number, number]
+): string | undefined {
+  if (coords.length < 3) return undefined;
+  let nearestIdx = 0;
+  let minD = Infinity;
+  const target: LatLng = {lat: stepCoord[0], lng: stepCoord[1]};
+  for (let i = 0; i < coords.length; i++) {
+    const d = haversineMeters(target, {lat: coords[i][0], lng: coords[i][1]});
+    if (d < minD) {
+      minD = d;
+      nearestIdx = i;
+    }
+  }
+  if (nearestIdx <= 0 || nearestIdx >= coords.length - 1) return undefined;
+
+  // Walk ~45m backward & ~45m forward along polyline to capture real intersection bend
+  let prevIdx = nearestIdx - 1;
+  while (
+    prevIdx > 0 &&
+    haversineMeters(
+      {lat: coords[nearestIdx][0], lng: coords[nearestIdx][1]},
+      {lat: coords[prevIdx][0], lng: coords[prevIdx][1]}
+    ) < 45
+  ) {
+    prevIdx--;
+  }
+  let nextIdx = nearestIdx + 1;
+  while (
+    nextIdx < coords.length - 1 &&
+    haversineMeters(
+      {lat: coords[nearestIdx][0], lng: coords[nearestIdx][1]},
+      {lat: coords[nextIdx][0], lng: coords[nextIdx][1]}
+    ) < 45
+  ) {
+    nextIdx++;
+  }
+
+  const cosLat = Math.cos((coords[nearestIdx][0] * Math.PI) / 180) || 1;
+  const v1x = (coords[nearestIdx][1] - coords[prevIdx][1]) * cosLat;
+  const v1y = coords[nearestIdx][0] - coords[prevIdx][0];
+  const v2x = (coords[nextIdx][1] - coords[nearestIdx][1]) * cosLat;
+  const v2y = coords[nextIdx][0] - coords[nearestIdx][0];
+
+  const len1 = Math.hypot(v1x, v1y);
+  const len2 = Math.hypot(v2x, v2y);
+  if (len1 < 1e-7 || len2 < 1e-7) return undefined;
+
+  // Left turns produce positive cross product (+angle), right turns negative (-angle)
+  const cross = v1x * v2y - v1y * v2x;
+  const dot = v1x * v2x + v1y * v2y;
+  const angleDeg = (Math.atan2(cross, dot) * 180) / Math.PI;
+
+  if (angleDeg >= 105) return 'sharp left';
+  if (angleDeg >= 36) return 'left';
+  if (angleDeg >= 18) return 'slight left';
+  if (angleDeg <= -105) return 'sharp right';
+  if (angleDeg <= -36) return 'right';
+  if (angleDeg <= -18) return 'slight right';
+  return 'straight';
+}
+
+export function classifyTurnType(
+  maneuverType: string,
+  maneuverModifier?: string,
+  instruction?: string
+): {label: string; modifier?: string} {
+  const t = (maneuverType || 'continue').toLowerCase();
+  const m = (maneuverModifier || '').toLowerCase();
+  const inst = (instruction || '').toLowerCase();
+
+  if (t === 'arrive') {
+    return {label: 'Destination', modifier: m || undefined};
+  }
+  if (t === 'roundabout' || t === 'rotary' || inst.includes('roundabout')) {
+    return {label: 'Roundabout', modifier: m || undefined};
+  }
+  if (m.includes('uturn') || m.includes('u-turn') || inst.includes('u-turn')) {
+    return {label: 'U-Turn', modifier: 'uturn'};
+  }
+  if (t === 'fork') {
+    if (m.includes('left') || inst.includes('left')) return {label: 'Fork Left', modifier: 'left'};
+    if (m.includes('right') || inst.includes('right')) return {label: 'Fork Right', modifier: 'right'};
+    return {label: 'Keep Fork', modifier: m || undefined};
+  }
+  if (t === 'merge') {
+    if (m.includes('left') || inst.includes('left')) return {label: 'Merge Left', modifier: 'left'};
+    if (m.includes('right') || inst.includes('right')) return {label: 'Merge Right', modifier: 'right'};
+    return {label: 'Merge Ahead', modifier: m || undefined};
+  }
+
+  if (m.includes('sharp left') || inst.includes('sharp left')) {
+    return {label: 'Sharp Left', modifier: 'sharp left'};
+  }
+  if (m.includes('slight left') || m.includes('keep left') || inst.includes('slight left') || inst.includes('keep left')) {
+    return {label: 'Slight Left', modifier: 'slight left'};
+  }
+  if (m.includes('left') || inst.includes('turn left')) {
+    return {label: 'Left Turn', modifier: 'left'};
+  }
+
+  if (m.includes('sharp right') || inst.includes('sharp right')) {
+    return {label: 'Sharp Right', modifier: 'sharp right'};
+  }
+  if (m.includes('slight right') || m.includes('keep right') || inst.includes('slight right') || inst.includes('keep right')) {
+    return {label: 'Slight Right', modifier: 'slight right'};
+  }
+  if (m.includes('right') || inst.includes('turn right')) {
+    return {label: 'Right Turn', modifier: 'right'};
+  }
+
+  if (t === 'depart') {
+    return {label: 'Start Route', modifier: m || 'straight'};
+  }
+  return {label: 'Go Straight', modifier: m || 'straight'};
+}
+
+export function computeLiveNavigationProgress(
+  route: RouteAlternative,
+  userLocation: LatLng | null
+): LiveNavigationProgress {
+  const steps = route.steps.length
+    ? route.steps
+    : [
+        {
+          instruction: `Follow ${route.label}`,
+          roadName: route.viaSummary || 'Route',
+          distanceMeters: route.distanceMeters,
+          durationSeconds: route.durationSeconds,
+          maneuverType: 'arrive',
+          location: route.coordinates[route.coordinates.length - 1] ?? [0, 0],
+        },
+      ];
+
+  // Compute monotonic cumulative distance along the route for each step junction
+  const stepPositions: number[] = [];
+  let prevOffset = 0;
+  for (let i = 0; i < steps.length; i++) {
+    if (i === 0) {
+      stepPositions.push(0);
+      continue;
+    }
+    if (i === steps.length - 1 && steps[i].maneuverType === 'arrive') {
+      stepPositions.push(route.distanceMeters);
+      continue;
+    }
+    const measured = measurePointAlongRoute(route, {
+      lat: steps[i].location[0],
+      lng: steps[i].location[1],
+    });
+    const clamped = Math.max(prevOffset, measured.coveredMeters);
+    stepPositions.push(clamped);
+    prevOffset = clamped;
+  }
+
+  let coveredMeters = 0;
+  let remainingMeters = route.distanceMeters;
+  let remainingSeconds = route.durationSeconds;
+  let nextStepIndex = steps.length > 1 ? 1 : 0;
+
+  if (userLocation) {
+    const progress = measurePointAlongRoute(route, userLocation);
+    coveredMeters = progress.coveredMeters;
+    remainingMeters = progress.remainingMeters;
+    remainingSeconds = progress.remainingSeconds;
+
+    const offRouteDist = haversineMeters(userLocation, progress.point);
+
+    // Find next turn junction ahead (> 12m past user)
+    let foundIdx = -1;
+    for (let i = 1; i < steps.length; i++) {
+      if (stepPositions[i] > coveredMeters + 12) {
+        foundIdx = i;
+        break;
+      }
+    }
+    nextStepIndex = foundIdx !== -1 ? foundIdx : steps.length - 1;
+
+    const chosenStep = steps[nextStepIndex];
+    const alongRouteMeters = Math.max(0, Math.round(stepPositions[nextStepIndex] - coveredMeters));
+    const directMeters = Math.round(
+      haversineMeters(userLocation, {lat: chosenStep.location[0], lng: chosenStep.location[1]})
+    );
+    const distanceToTurnMeters = offRouteDist > 120 ? directMeters : alongRouteMeters;
+
+    const inferredMod =
+      chosenStep.maneuverModifier ||
+      (chosenStep.maneuverType !== 'arrive' && chosenStep.maneuverType !== 'depart'
+        ? inferModifierFromPolyline(route.coordinates, chosenStep.location)
+        : undefined);
+    const classified = classifyTurnType(chosenStep.maneuverType, inferredMod, chosenStep.instruction);
+
+    return {
+      nextStep: chosenStep,
+      nextStepIndex,
+      distanceToTurnMeters,
+      turnTypeLabel: classified.label,
+      maneuverType: chosenStep.maneuverType,
+      maneuverModifier: classified.modifier,
+      remainingMeters,
+      remainingSeconds,
+      coveredMeters,
+    };
+  }
+
+  const chosenStep = steps[nextStepIndex];
+  const initialDist =
+    nextStepIndex > 0
+      ? Math.max(
+          0,
+          Math.round(
+            stepPositions[nextStepIndex] > 0
+              ? stepPositions[nextStepIndex]
+              : steps[0]?.distanceMeters ?? route.distanceMeters
+          )
+        )
+      : route.distanceMeters;
+
+  const inferredMod =
+    chosenStep.maneuverModifier ||
+    (chosenStep.maneuverType !== 'arrive' && chosenStep.maneuverType !== 'depart'
+      ? inferModifierFromPolyline(route.coordinates, chosenStep.location)
+      : undefined);
+  const classified = classifyTurnType(chosenStep.maneuverType, inferredMod, chosenStep.instruction);
+
+  return {
+    nextStep: chosenStep,
+    nextStepIndex,
+    distanceToTurnMeters: initialDist,
+    turnTypeLabel: classified.label,
+    maneuverType: chosenStep.maneuverType,
+    maneuverModifier: classified.modifier,
+    remainingMeters,
+    remainingSeconds,
+    coveredMeters,
+  };
+}
+

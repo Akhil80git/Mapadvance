@@ -70,3 +70,15 @@ export interface InspectedRoutePoint {
   remainingSeconds: number;
 }
 
+export interface LiveNavigationProgress {
+  nextStep: RouteStep;
+  nextStepIndex: number;
+  distanceToTurnMeters: number;
+  turnTypeLabel: string;
+  maneuverType: string;
+  maneuverModifier?: string;
+  remainingMeters: number;
+  remainingSeconds: number;
+  coveredMeters: number;
+}
+

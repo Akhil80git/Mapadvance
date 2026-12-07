@@ -1,13 +1,14 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {AnimatePresence, motion} from 'motion/react';
 import {ChevronUp, Layers, LocateFixed, WifiOff} from 'lucide-react';
+import {BottomNavCockpit} from './components/BottomNavCockpit';
 import {MapCanvas} from './components/MapCanvas';
 import {NavigationHUD} from './components/NavigationHUD';
 import {OfflineManagerModal} from './components/OfflineManagerModal';
 import {RoutePanel} from './components/RoutePanel';
 import {TopSearchBar} from './components/TopSearchBar';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
-import {savePlaceToOfflineDb, toggleSavedPlace} from './services/offlineDb';
+import {haversineMeters, savePlaceToOfflineDb, toggleSavedPlace} from './services/offlineDb';
 import {calculateFreeOsmRoutes, measurePointAlongRoute} from './services/osmRouting';
 import {reverseGeocodePlace} from './services/osmSearch';
 import {getOfflineTileStats} from './services/tileCacher';
@@ -22,7 +23,28 @@ import {
 } from './types/maps';
 
 const LAST_LOC_STORAGE_KEY = 'wayfinder_last_gps_v1';
+const WAYFINDER_SESSION_KEY = 'wayfinder_active_session_v1';
 const MADHYA_PRADESH_CENTER: LatLng = {lat: 23.4733, lng: 77.9479};
+
+interface PersistedNavSession {
+  version: 1;
+  savedAt: number;
+  mapCenter: LatLng;
+  targetZoom: number;
+  mapStyle: MapThemeStyle;
+  followGps: boolean;
+  searchQuery: string;
+  destination: PlaceResult | null;
+  lockedOrigin: LatLng;
+  viaStops: PlaceResult[];
+  suggestedViaPlaces: PlaceResult[];
+  travelMode: TravelMode;
+  routes: RouteAlternative[];
+  selectedRouteId: string | null;
+  isNavigationActive: boolean;
+  isRouteDrawerOpen: boolean;
+  lastKnownUserLocation: LatLng | null;
+}
 
 const MAP_STYLE_OPTIONS: {
   id: MapThemeStyle;
@@ -39,12 +61,23 @@ function isInsideIndia(c: LatLng): boolean {
   return c.lat >= 6.5 && c.lat <= 37.2 && c.lng >= 68.0 && c.lng <= 97.5;
 }
 
+function isValidCoord(c: unknown): c is LatLng {
+  if (!c || typeof c !== 'object') return false;
+  const pt = c as Partial<LatLng>;
+  return (
+    typeof pt.lat === 'number' &&
+    typeof pt.lng === 'number' &&
+    Number.isFinite(pt.lat) &&
+    Number.isFinite(pt.lng)
+  );
+}
+
 function loadInitialCenter(): LatLng {
   try {
     const raw = localStorage.getItem(LAST_LOC_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as LatLng;
-      if (typeof parsed.lat === 'number' && typeof parsed.lng === 'number' && isInsideIndia(parsed)) {
+      if (isValidCoord(parsed) && isInsideIndia(parsed)) {
         return parsed;
       }
     }
@@ -54,45 +87,219 @@ function loadInitialCenter(): LatLng {
   return MADHYA_PRADESH_CENTER;
 }
 
+function loadInitialSession(): PersistedNavSession | null {
+  try {
+    const raw = localStorage.getItem(WAYFINDER_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedNavSession>;
+    if (!parsed || parsed.version !== 1) return null;
+    if (!isValidCoord(parsed.mapCenter)) return null;
+    return {
+      version: 1,
+      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
+      mapCenter: parsed.mapCenter,
+      targetZoom: typeof parsed.targetZoom === 'number' ? parsed.targetZoom : 7,
+      mapStyle:
+        parsed.mapStyle === 'vibrant' ||
+        parsed.mapStyle === 'osm' ||
+        parsed.mapStyle === 'terrain' ||
+        parsed.mapStyle === 'satellite'
+          ? parsed.mapStyle
+          : 'vibrant',
+      followGps: Boolean(parsed.followGps),
+      searchQuery: typeof parsed.searchQuery === 'string' ? parsed.searchQuery : '',
+      destination: parsed.destination ?? null,
+      lockedOrigin: isValidCoord(parsed.lockedOrigin) ? parsed.lockedOrigin : parsed.mapCenter,
+      viaStops: Array.isArray(parsed.viaStops) ? parsed.viaStops : [],
+      suggestedViaPlaces: Array.isArray(parsed.suggestedViaPlaces) ? parsed.suggestedViaPlaces : [],
+      travelMode:
+        parsed.travelMode === 'driving' ||
+        parsed.travelMode === 'cycling' ||
+        parsed.travelMode === 'walking'
+          ? parsed.travelMode
+          : 'driving',
+      routes: Array.isArray(parsed.routes) ? parsed.routes : [],
+      selectedRouteId: typeof parsed.selectedRouteId === 'string' ? parsed.selectedRouteId : null,
+      isNavigationActive: Boolean(parsed.isNavigationActive && parsed.destination),
+      isRouteDrawerOpen: parsed.isRouteDrawerOpen ?? true,
+      lastKnownUserLocation: isValidCoord(parsed.lastKnownUserLocation)
+        ? parsed.lastKnownUserLocation
+        : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function persistSessionSnapshot(session: PersistedNavSession) {
+  try {
+    localStorage.setItem(WAYFINDER_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    try {
+      const compact: PersistedNavSession = {
+        ...session,
+        routes: [],
+      };
+      localStorage.setItem(WAYFINDER_SESSION_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore storage error
+    }
+  }
+}
+
+function makeRouteSignature(
+  destination: PlaceResult | null,
+  travelMode: TravelMode,
+  viaStops: PlaceResult[]
+): string {
+  if (!destination) return '';
+  return `${destination.id}|${destination.lat.toFixed(5)},${destination.lng.toFixed(5)}|${travelMode}|${viaStops
+    .map((v) => v.id)
+    .join(',')}`;
+}
+
 export default function App() {
   const isOnline = useOnlineStatus();
+  const initialSessionRef = useRef<PersistedNavSession | null | undefined>(undefined);
+  if (initialSessionRef.current === undefined) {
+    initialSessionRef.current = loadInitialSession();
+  }
+  const initialSession = initialSessionRef.current;
+  const fallbackCenter = initialSession?.mapCenter ?? loadInitialCenter();
 
-  const [mapCenter, setMapCenter] = useState<LatLng>(loadInitialCenter);
-  const latestViewportCenterRef = useRef<LatLng>(mapCenter);
-  const [targetZoom, setTargetZoom] = useState<number>(7);
+  const [mapCenter, setMapCenter] = useState<LatLng>(fallbackCenter);
+  const latestViewportCenterRef = useRef<LatLng>(fallbackCenter);
+  const [targetZoom, setTargetZoom] = useState<number>(initialSession?.targetZoom ?? 7);
+  const latestViewportZoomRef = useRef<number>(initialSession?.targetZoom ?? 7);
   const [viewTrigger, setViewTrigger] = useState<number>(0);
-  const [mapStyle, setMapStyle] = useState<MapThemeStyle>('vibrant');
+  const [mapStyle, setMapStyle] = useState<MapThemeStyle>(initialSession?.mapStyle ?? 'vibrant');
   const [showLayerPicker, setShowLayerPicker] = useState(false);
 
-  const [userLocation, setUserLocation] = useState<LatLng | null>(null);
+  const [userLocation, setUserLocation] = useState<LatLng | null>(
+    initialSession?.lastKnownUserLocation ?? null
+  );
   const [accuracyMeters, setAccuracyMeters] = useState<number | null>(null);
+  const [liveSpeedKmh, setLiveSpeedKmh] = useState<number>(0);
   const [gpsNotice, setGpsNotice] = useState<string | null>(null);
-  const [followGps, setFollowGps] = useState<boolean>(false);
-  const hasCenteredInitialGpsRef = useRef(false);
+  const [followGps, setFollowGps] = useState<boolean>(initialSession?.followGps ?? false);
+  const hasCenteredInitialGpsRef = useRef(
+    Boolean(initialSession?.destination || initialSession?.isNavigationActive)
+  );
+  const lastGpsFixRef = useRef<{coords: LatLng; time: number} | null>(null);
+  const lastMovingFixAtRef = useRef<number>(0);
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [destination, setDestination] = useState<PlaceResult | null>(null);
-  const [lockedOrigin, setLockedOrigin] = useState<LatLng>(loadInitialCenter);
-  const [viaStops, setViaStops] = useState<PlaceResult[]>([]);
-  const [suggestedViaPlaces, setSuggestedViaPlaces] = useState<PlaceResult[]>([]);
-  const [travelMode, setTravelMode] = useState<TravelMode>('driving');
-  const [routes, setRoutes] = useState<RouteAlternative[]>([]);
-  const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState(initialSession?.searchQuery ?? '');
+  const [destination, setDestination] = useState<PlaceResult | null>(
+    initialSession?.destination ?? null
+  );
+  const [lockedOrigin, setLockedOrigin] = useState<LatLng>(
+    initialSession?.lockedOrigin ?? fallbackCenter
+  );
+  const [viaStops, setViaStops] = useState<PlaceResult[]>(initialSession?.viaStops ?? []);
+  const [suggestedViaPlaces, setSuggestedViaPlaces] = useState<PlaceResult[]>(
+    initialSession?.suggestedViaPlaces ?? []
+  );
+  const [travelMode, setTravelMode] = useState<TravelMode>(
+    initialSession?.travelMode ?? 'driving'
+  );
+  const [routes, setRoutes] = useState<RouteAlternative[]>(initialSession?.routes ?? []);
+  const [selectedRouteId, setSelectedRouteId] = useState<string | null>(
+    initialSession?.selectedRouteId ?? null
+  );
   const [isRouting, setIsRouting] = useState(false);
   const [routesFromCache, setRoutesFromCache] = useState(false);
   const [highlightedStep, setHighlightedStep] = useState<RouteStep | null>(null);
   const [inspectedPoint, setInspectedPoint] = useState<InspectedRoutePoint | null>(null);
-  const [isNavigationActive, setIsNavigationActive] = useState(false);
-  const [isRouteDrawerOpen, setIsRouteDrawerOpen] = useState(true);
+  const [isNavigationActive, setIsNavigationActive] = useState(
+    initialSession?.isNavigationActive ?? false
+  );
+  const [isRouteDrawerOpen, setIsRouteDrawerOpen] = useState(
+    initialSession?.isRouteDrawerOpen ?? true
+  );
+
+  const computedRouteSignatureRef = useRef<string>(
+    initialSession?.routes?.length
+      ? makeRouteSignature(
+          initialSession.destination,
+          initialSession.travelMode,
+          initialSession.viaStops
+        )
+      : ''
+  );
+  const routesRef = useRef<RouteAlternative[]>(routes);
+  routesRef.current = routes;
+  const isNavActiveRef = useRef<boolean>(isNavigationActive);
+  isNavActiveRef.current = isNavigationActive;
+  const lastOffRouteRerouteAtRef = useRef<number>(0);
 
   const [isOfflineModalOpen, setIsOfflineModalOpen] = useState(false);
-  const [offlineTargetCenter, setOfflineTargetCenter] = useState<LatLng>(loadInitialCenter);
+  const [offlineTargetCenter, setOfflineTargetCenter] = useState<LatLng>(fallbackCenter);
   const [offlineTargetLabel, setOfflineTargetLabel] = useState('Current Map Area');
   const [cachedTileCount, setCachedTileCount] = useState(0);
 
   useEffect(() => {
     void getOfflineTileStats().then((stats) => setCachedTileCount(stats.tileCount));
     void import('./services/satnaOfflinePack').then((m) => m.loadSatnaRegionPack());
+  }, []);
+
+  const applyGpsPosition = useCallback((pos: GeolocationPosition) => {
+    const coords: LatLng = {
+      lat: pos.coords.latitude,
+      lng: pos.coords.longitude,
+    };
+    const now =
+      typeof pos.timestamp === 'number' && Number.isFinite(pos.timestamp)
+        ? pos.timestamp
+        : Date.now();
+
+    let rawSpeedKmh: number | null = null;
+    if (
+      typeof pos.coords.speed === 'number' &&
+      Number.isFinite(pos.coords.speed) &&
+      pos.coords.speed >= 0
+    ) {
+      rawSpeedKmh = pos.coords.speed * 3.6;
+    } else if (lastGpsFixRef.current) {
+      const dtSec = (now - lastGpsFixRef.current.time) / 1000;
+      const movedMeters = haversineMeters(lastGpsFixRef.current.coords, coords);
+      if (dtSec >= 0.4 && dtSec <= 25 && (pos.coords.accuracy ?? 25) <= 65 && movedMeters >= 2.2) {
+        rawSpeedKmh = (movedMeters / dtSec) * 3.6;
+      } else if (dtSec >= 0.4) {
+        rawSpeedKmh = 0;
+      }
+    }
+
+    lastGpsFixRef.current = {coords, time: now};
+
+    if (rawSpeedKmh !== null) {
+      const cleaned = rawSpeedKmh < 1.8 ? 0 : Math.min(180, rawSpeedKmh);
+      if (cleaned > 0) {
+        lastMovingFixAtRef.current = now;
+      }
+      setLiveSpeedKmh((prev) =>
+        cleaned === 0 ? 0 : Math.round(prev > 0 ? prev * 0.35 + cleaned * 0.65 : cleaned)
+      );
+    }
+
+    setUserLocation(coords);
+    setAccuracyMeters(pos.coords.accuracy);
+    setGpsNotice(null);
+    try {
+      localStorage.setItem(LAST_LOC_STORAGE_KEY, JSON.stringify(coords));
+    } catch {
+      // Ignore storage error
+    }
+    if (!hasCenteredInitialGpsRef.current) {
+      hasCenteredInitialGpsRef.current = true;
+      if (isInsideIndia(coords)) {
+        latestViewportCenterRef.current = coords;
+        latestViewportZoomRef.current = 14;
+        setMapCenter(coords);
+        setLockedOrigin(coords);
+        setTargetZoom(14);
+        setViewTrigger((v) => v + 1);
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -102,30 +309,7 @@ export default function App() {
     }
 
     const watchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        const coords: LatLng = {
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-        };
-        setUserLocation(coords);
-        setAccuracyMeters(pos.coords.accuracy);
-        setGpsNotice(null);
-        try {
-          localStorage.setItem(LAST_LOC_STORAGE_KEY, JSON.stringify(coords));
-        } catch {
-          // Ignore storage error
-        }
-        if (!hasCenteredInitialGpsRef.current) {
-          hasCenteredInitialGpsRef.current = true;
-          if (isInsideIndia(coords)) {
-            latestViewportCenterRef.current = coords;
-            setMapCenter(coords);
-            setLockedOrigin(coords);
-            setTargetZoom(14);
-            setViewTrigger((v) => v + 1);
-          }
-        }
-      },
+      applyGpsPosition,
       (err) => {
         if (err.code === err.PERMISSION_DENIED) {
           setGpsNotice('Location permission off — tap GPS button or route from map center');
@@ -133,18 +317,153 @@ export default function App() {
       },
       {
         enableHighAccuracy: true,
-        maximumAge: 10000,
-        timeout: 12000,
+        maximumAge: 2500,
+        timeout: 15000,
       }
     );
 
-    return () => navigator.geolocation.clearWatch(watchId);
+    // When returning from another app, immediately pulse GPS without resetting UI
+    const refreshGpsOnResume = () => {
+      if (document.visibilityState === 'visible') {
+        navigator.geolocation.getCurrentPosition(
+          applyGpsPosition,
+          () => {},
+          {enableHighAccuracy: true, maximumAge: 1500, timeout: 8000}
+        );
+      }
+    };
+
+    document.addEventListener('visibilitychange', refreshGpsOnResume);
+    window.addEventListener('pageshow', refreshGpsOnResume);
+    window.addEventListener('focus', refreshGpsOnResume);
+
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+      document.removeEventListener('visibilitychange', refreshGpsOnResume);
+      window.removeEventListener('pageshow', refreshGpsOnResume);
+      window.removeEventListener('focus', refreshGpsOnResume);
+    };
+  }, [applyGpsPosition]);
+
+  // Smoothly decay live speed to 0 km/h when stationary > 5 seconds
+  useEffect(() => {
+    if (!isNavigationActive) {
+      setLiveSpeedKmh(0);
+      return;
+    }
+    const timer = setInterval(() => {
+      if (Date.now() - lastMovingFixAtRef.current > 5000) {
+        setLiveSpeedKmh((prev) => (prev === 0 ? 0 : 0));
+      }
+    }, 2200);
+    return () => clearInterval(timer);
+  }, [isNavigationActive]);
+
+  // Keep screen awake cleanly during live navigation and re-acquire upon switching back
+  useEffect(() => {
+    if (!isNavigationActive) return;
+    let sentinel: WakeLockSentinel | null = null;
+    let cancelled = false;
+
+    const acquireWakeLock = async () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: {request: (type: 'screen') => Promise<WakeLockSentinel>};
+        };
+        if (nav.wakeLock) {
+          sentinel = await nav.wakeLock.request('screen');
+        }
+      } catch {
+        // Optional on unsupported browsers
+      }
+    };
+
+    void acquireWakeLock();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void acquireWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (sentinel) {
+        void sentinel.release().catch(() => {});
+      }
+    };
+  }, [isNavigationActive]);
+
+  // Synchronously persist active session state so app switching or background discard never refreshes/loses progress
+  const sessionDraftRef = useRef<PersistedNavSession | null>(null);
+  sessionDraftRef.current = {
+    version: 1,
+    savedAt: Date.now(),
+    mapCenter: latestViewportCenterRef.current,
+    targetZoom: latestViewportZoomRef.current,
+    mapStyle,
+    followGps,
+    searchQuery,
+    destination,
+    lockedOrigin,
+    viaStops,
+    suggestedViaPlaces,
+    travelMode,
+    routes,
+    selectedRouteId,
+    isNavigationActive,
+    isRouteDrawerOpen,
+    lastKnownUserLocation: userLocation,
+  };
+
+  useEffect(() => {
+    if (sessionDraftRef.current) {
+      persistSessionSnapshot(sessionDraftRef.current);
+    }
+  }, [
+    mapStyle,
+    followGps,
+    searchQuery,
+    destination,
+    lockedOrigin,
+    viaStops,
+    suggestedViaPlaces,
+    travelMode,
+    routes,
+    selectedRouteId,
+    isNavigationActive,
+    isRouteDrawerOpen,
+    userLocation,
+  ]);
+
+  useEffect(() => {
+    const flushOnBackground = () => {
+      if (sessionDraftRef.current) {
+        persistSessionSnapshot({
+          ...sessionDraftRef.current,
+          mapCenter: latestViewportCenterRef.current,
+          targetZoom: latestViewportZoomRef.current,
+          savedAt: Date.now(),
+        });
+      }
+    };
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') flushOnBackground();
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    window.addEventListener('pagehide', flushOnBackground);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisChange);
+      window.removeEventListener('pagehide', flushOnBackground);
+    };
   }, []);
 
   const routeOrigin = userLocation ?? lockedOrigin;
 
   useEffect(() => {
     if (!destination) {
+      computedRouteSignatureRef.current = '';
       setRoutes([]);
       setSuggestedViaPlaces([]);
       setSelectedRouteId(null);
@@ -155,12 +474,37 @@ export default function App() {
       return;
     }
 
+    const sig = makeRouteSignature(destination, travelMode, viaStops);
+
+    // While actively navigating, do NOT wipe/recompute routes on small GPS shifts or app resume;
+    // only reroute silently if user genuinely went >650m off the active polyline.
+    if (
+      isNavActiveRef.current &&
+      routesRef.current.length > 0 &&
+      computedRouteSignatureRef.current === sig
+    ) {
+      const currentActive =
+        routesRef.current.find((r) => r.id === selectedRouteId) ?? routesRef.current[0];
+      const offRouteDist = currentActive
+        ? haversineMeters(routeOrigin, measurePointAlongRoute(currentActive, routeOrigin).point)
+        : 0;
+      const now = Date.now();
+      if (offRouteDist <= 650 || now - lastOffRouteRerouteAtRef.current < 30_000) {
+        return;
+      }
+      lastOffRouteRerouteAtRef.current = now;
+    }
+
     let active = true;
     const abortCtrl = new AbortController();
+    const isSilentNavReroute =
+      isNavActiveRef.current &&
+      routesRef.current.length > 0 &&
+      computedRouteSignatureRef.current === sig;
 
     async function compute() {
       if (!destination) return;
-      setIsRouting(true);
+      if (!isSilentNavReroute) setIsRouting(true);
       try {
         const res = await calculateFreeOsmRoutes(
           routeOrigin,
@@ -170,6 +514,7 @@ export default function App() {
           abortCtrl.signal
         );
         if (!active) return;
+        computedRouteSignatureRef.current = sig;
         setRoutes(res.routes);
         setSuggestedViaPlaces(res.suggestedViaPlaces);
         setRoutesFromCache(res.fromCache);
@@ -179,7 +524,7 @@ export default function App() {
       } catch {
         // Aborted
       } finally {
-        if (active) setIsRouting(false);
+        if (active && !isSilentNavReroute) setIsRouting(false);
       }
     }
 
@@ -289,8 +634,11 @@ export default function App() {
     [destination]
   );
 
-  const handleMapCenterChange = useCallback((c: LatLng) => {
+  const handleMapCenterChange = useCallback((c: LatLng, zoom?: number) => {
     latestViewportCenterRef.current = c;
+    if (typeof zoom === 'number') {
+      latestViewportZoomRef.current = zoom;
+    }
   }, []);
 
   const handleUserPanStart = useCallback(() => {
@@ -389,7 +737,11 @@ export default function App() {
         {/* Colorful Map Style Picker + Live GPS Recenter Stack */}
         <div
           className={`fixed right-3.5 z-[880] flex flex-col items-end gap-2.5 transition-[bottom] duration-150 ${
-            destination && isRouteDrawerOpen ? 'bottom-[50dvh] lg:bottom-6' : 'bottom-6'
+            destination && isRouteDrawerOpen
+              ? 'bottom-[50dvh] lg:bottom-6'
+              : activeRoute && isNavigationActive && !isRouteDrawerOpen
+              ? 'bottom-[96px]'
+              : 'bottom-6'
           }`}
         >
           <AnimatePresence>
@@ -457,22 +809,34 @@ export default function App() {
           </button>
         </div>
 
-        {/* Bottom Drawer Toggle Icon when RoutePanel is minimized/hidden */}
+        {/* Bottom Cockpit during Active Navigation OR Drawer Toggle Pill when minimized */}
         <AnimatePresence>
-          {destination && !isRouteDrawerOpen && (
-            <motion.button
-              type="button"
-              initial={{opacity: 0, y: 18, scale: 0.95}}
-              animate={{opacity: 1, y: 0, scale: 1}}
-              exit={{opacity: 0, y: 18, scale: 0.95}}
-              transition={{duration: 0.2, ease: [0.16, 1, 0.3, 1]}}
-              onClick={() => setIsRouteDrawerOpen(true)}
-              className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[890] min-h-[46px] inline-flex items-center gap-2 rounded-2xl bg-gradient-to-r from-indigo-700 via-blue-700 to-teal-600 px-5 py-2.5 text-xs font-bold text-white shadow-xl shadow-indigo-950/30 border border-white/25 hover:brightness-110 active:scale-[0.98] transition whitespace-nowrap"
-              aria-label="Open routes and shortcuts drawer"
-            >
-              <ChevronUp className="h-4 w-4 text-amber-300 shrink-0" />
-              <span className="font-display tracking-wide">Routes & Details</span>
-            </motion.button>
+          {destination && !isRouteDrawerOpen && isNavigationActive && activeRoute ? (
+            <BottomNavCockpit
+              key="bottom-nav-cockpit"
+              route={activeRoute}
+              userLocation={userLocation}
+              speedKmh={liveSpeedKmh}
+              onOpenRoutesDrawer={() => setIsRouteDrawerOpen(true)}
+            />
+          ) : (
+            destination &&
+            !isRouteDrawerOpen && (
+              <motion.button
+                key="routes-drawer-pill"
+                type="button"
+                initial={{opacity: 0, y: 18, scale: 0.95}}
+                animate={{opacity: 1, y: 0, scale: 1}}
+                exit={{opacity: 0, y: 18, scale: 0.95}}
+                transition={{duration: 0.2, ease: [0.16, 1, 0.3, 1]}}
+                onClick={() => setIsRouteDrawerOpen(true)}
+                className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[890] min-h-[46px] inline-flex items-center gap-2 rounded-2xl bg-gradient-to-r from-indigo-700 via-blue-700 to-teal-600 px-5 py-2.5 text-xs font-bold text-white shadow-xl shadow-indigo-950/30 border border-white/25 hover:brightness-110 active:scale-[0.98] transition whitespace-nowrap"
+                aria-label="Open routes and shortcuts drawer"
+              >
+                <ChevronUp className="h-4 w-4 text-amber-300 shrink-0" />
+                <span className="font-display tracking-wide">Routes & Details</span>
+              </motion.button>
+            )
           )}
         </AnimatePresence>
 

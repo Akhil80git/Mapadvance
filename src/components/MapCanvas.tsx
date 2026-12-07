@@ -962,8 +962,8 @@ const MapCanvasInner: React.FC<MapCanvasProps> = ({
         if (bounds.isValid()) {
           const isDesktop = window.innerWidth >= 1024;
           map.fitBounds(bounds, {
-            paddingTopLeft: isNavigationActive ? [36, 114] : isDesktop ? [430, 52] : [36, 52],
-            paddingBottomRight: isNavigationActive ? [36, 76] : isDesktop ? [52, 52] : [36, 240],
+            paddingTopLeft: isNavigationActive ? [36, 128] : isDesktop ? [430, 52] : [36, 52],
+            paddingBottomRight: isNavigationActive ? [36, 108] : isDesktop ? [52, 52] : [36, 240],
             maxZoom: 16,
             animate: true,
           });

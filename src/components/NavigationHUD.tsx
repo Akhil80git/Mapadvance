@@ -10,8 +10,11 @@ import {
   X,
 } from 'lucide-react';
 import {InspectedRoutePoint, LatLng, RouteAlternative} from '../types/maps';
-import {haversineMeters} from '../services/offlineDb';
-import {formatDistance, formatDuration} from '../services/osmRouting';
+import {
+  computeLiveNavigationProgress,
+  formatDistance,
+  formatDuration,
+} from '../services/osmRouting';
 
 interface NavigationHUDProps {
   route: RouteAlternative;
@@ -43,28 +46,9 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
 }) => {
   if (!isNavigationActive && !inspectedPoint) return null;
 
-  let activeStepIdx = 0;
-  let distToNext = route.steps[0]?.distanceMeters ?? 0;
-
-  if (userLocation && route.steps.length > 1) {
-    let minD = Infinity;
-    route.steps.forEach((s, idx) => {
-      const d = haversineMeters(userLocation, {lat: s.location[0], lng: s.location[1]});
-      if (d < minD) {
-        minD = d;
-        activeStepIdx = idx;
-      }
-    });
-    const nextIdx = Math.min(activeStepIdx + 1, route.steps.length - 1);
-    const nextStep = route.steps[nextIdx];
-    distToNext = haversineMeters(userLocation, {
-      lat: nextStep.location[0],
-      lng: nextStep.location[1],
-    });
-    activeStepIdx = nextIdx;
-  }
-
-  const currentStep = route.steps[activeStepIdx] ?? route.steps[0];
+  const liveProgress = computeLiveNavigationProgress(route, userLocation);
+  const currentStep = liveProgress.nextStep;
+  const distToNext = liveProgress.distanceToTurnMeters;
   const isShowingPoint = Boolean(inspectedPoint);
 
   const inspectedPct =
@@ -105,7 +89,10 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
             {isShowingPoint ? (
               <Navigation className="h-5 w-5 text-white shrink-0" />
             ) : currentStep ? (
-              <StepIcon type={currentStep.maneuverType} modifier={currentStep.maneuverModifier} />
+              <StepIcon
+                type={liveProgress.maneuverType}
+                modifier={liveProgress.maneuverModifier}
+              />
             ) : (
               <Navigation className="h-5 w-5 text-white shrink-0" />
             )}
@@ -130,14 +117,15 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
             ) : (
               <>
                 <div className="font-mono-nums text-xs font-bold text-emerald-300 truncate">
-                  In {formatDistance(distToNext)} · {formatDistance(route.distanceMeters)} ·{' '}
-                  {formatDuration(route.durationSeconds)}
+                  In {formatDistance(distToNext)} ({liveProgress.turnTypeLabel}) ·{' '}
+                  {formatDistance(liveProgress.remainingMeters)} left ·{' '}
+                  {formatDuration(liveProgress.remainingSeconds)}
                 </div>
                 <div className="font-display truncate text-sm font-bold text-white mt-0.5">
                   {currentStep?.instruction || `${route.label} via ${route.viaSummary}`}
                 </div>
                 <div className="truncate text-[11px] text-indigo-200 mt-0.5">
-                  {route.label} · via {route.viaSummary} · Tap any route for distance
+                  {route.label} · via {route.viaSummary}
                 </div>
               </>
             )}
