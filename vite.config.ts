@@ -18,6 +18,7 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'nav-notify-sw.js',
         ],
         manifest: {
           id: '/',
@@ -52,6 +53,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          importScripts: ['/nav-notify-sw.js'],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json}'],
           maximumFileSizeToCacheInBytes: 25 * 1024 * 1024,
           cleanupOutdatedCaches: true,

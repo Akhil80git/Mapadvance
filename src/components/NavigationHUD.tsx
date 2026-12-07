@@ -2,6 +2,8 @@ import React from 'react';
 import {motion} from 'motion/react';
 import {
   ArrowUp,
+  Bell,
+  BellRing,
   CornerUpLeft,
   CornerUpRight,
   MapPin,
@@ -9,6 +11,7 @@ import {
   RotateCw,
   X,
 } from 'lucide-react';
+import {NavNotificationPermission} from '../services/liveNavNotification';
 import {InspectedRoutePoint, LatLng, RouteAlternative} from '../types/maps';
 import {
   computeLiveNavigationProgress,
@@ -21,6 +24,9 @@ interface NavigationHUDProps {
   userLocation: LatLng | null;
   inspectedPoint: InspectedRoutePoint | null;
   isNavigationActive: boolean;
+  notifPermission?: NavNotificationPermission;
+  notifEnabled?: boolean;
+  onToggleNotifications?: () => void;
   onClearInspectedPoint: () => void;
   onStopNavigation: () => void;
 }
@@ -41,6 +47,9 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
   userLocation,
   inspectedPoint,
   isNavigationActive,
+  notifPermission = 'default',
+  notifEnabled = true,
+  onToggleNotifications,
   onClearInspectedPoint,
   onStopNavigation,
 }) => {
@@ -130,6 +139,38 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
               </>
             )}
           </div>
+
+          {!isShowingPoint &&
+            notifPermission !== 'unsupported' &&
+            onToggleNotifications && (
+              <button
+                type="button"
+                onClick={onToggleNotifications}
+                className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl transition shrink-0 ${
+                  notifPermission === 'granted' && notifEnabled
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/35 hover:bg-emerald-500/30'
+                    : 'bg-amber-500/20 text-amber-300 border border-amber-400/35 hover:bg-amber-500/30'
+                }`}
+                aria-label={
+                  notifPermission === 'granted' && notifEnabled
+                    ? 'Live background notification active (tap to pause)'
+                    : 'Turn on live background notification'
+                }
+                title={
+                  notifPermission === 'granted' && notifEnabled
+                    ? 'Live notification ON (visible when switching apps)'
+                    : notifPermission === 'denied'
+                    ? 'Notification blocked in browser settings'
+                    : 'Enable live notification when switching apps'
+                }
+              >
+                {notifPermission === 'granted' && notifEnabled ? (
+                  <BellRing className="h-4.5 w-4.5" />
+                ) : (
+                  <Bell className="h-4.5 w-4.5" />
+                )}
+              </button>
+            )}
 
           <button
             type="button"

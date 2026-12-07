@@ -59,11 +59,17 @@ if (import.meta.env.PROD) {
     immediate: true,
   });
 } else if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-  // Ensure stale dev Service Workers never serve mismatched cached modules in preview
+  // Ensure stale dev Workbox SW never serves mismatched cached modules, while keeping lightweight nav-notify-sw.js
   void navigator.serviceWorker.getRegistrations().then(async (regs) => {
     let hadDevSw = false;
+    let hasNotifySw = false;
     for (const reg of regs) {
-      if (reg.active?.scriptURL.includes('dev-sw.js') || reg.waiting?.scriptURL.includes('dev-sw.js')) {
+      const url = reg.active?.scriptURL || reg.waiting?.scriptURL || reg.installing?.scriptURL || '';
+      if (url.includes('nav-notify-sw.js')) {
+        hasNotifySw = true;
+        continue;
+      }
+      if (url.includes('dev-sw.js')) {
         hadDevSw = true;
       }
       await reg.unregister();
@@ -74,6 +80,10 @@ if (import.meta.env.PROD) {
         names.filter((n) => n.includes('workbox')).map((n) => caches.delete(n))
       );
       window.location.reload();
+      return;
+    }
+    if (!hasNotifySw) {
+      void navigator.serviceWorker.register('/nav-notify-sw.js', {scope: '/'}).catch(() => {});
     }
   });
 }

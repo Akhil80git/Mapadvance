@@ -9,7 +9,19 @@ import {RoutePanel} from './components/RoutePanel';
 import {TopSearchBar} from './components/TopSearchBar';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {haversineMeters, savePlaceToOfflineDb, toggleSavedPlace} from './services/offlineDb';
-import {calculateFreeOsmRoutes, measurePointAlongRoute} from './services/osmRouting';
+import {
+  clearLiveNavNotification,
+  ensureNavNotificationRegistration,
+  getNotificationPermissionState,
+  NavNotificationPermission,
+  pushLiveNavNotification,
+  requestNavNotificationPermission,
+} from './services/liveNavNotification';
+import {
+  calculateFreeOsmRoutes,
+  computeLiveNavigationProgress,
+  measurePointAlongRoute,
+} from './services/osmRouting';
 import {reverseGeocodePlace} from './services/osmSearch';
 import {getOfflineTileStats} from './services/tileCacher';
 import {
@@ -237,9 +249,30 @@ export default function App() {
   const [offlineTargetLabel, setOfflineTargetLabel] = useState('Current Map Area');
   const [cachedTileCount, setCachedTileCount] = useState(0);
 
+  const [notifPermission, setNotifPermission] = useState<NavNotificationPermission>(
+    getNotificationPermissionState
+  );
+  const [notifEnabled, setNotifEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('wayfinder_live_notif_enabled') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+
+  const liveSpeedRef = useRef<number>(liveSpeedKmh);
+  liveSpeedRef.current = liveSpeedKmh;
+  const userLocationRef = useRef<LatLng | null>(userLocation);
+  userLocationRef.current = userLocation;
+  const destinationRef = useRef<PlaceResult | null>(destination);
+  destinationRef.current = destination;
+  const notifEnabledRef = useRef<boolean>(notifEnabled);
+  notifEnabledRef.current = notifEnabled;
+
   useEffect(() => {
     void getOfflineTileStats().then((stats) => setCachedTileCount(stats.tileCount));
     void import('./services/satnaOfflinePack').then((m) => m.loadSatnaRegionPack());
+    void ensureNavNotificationRegistration();
   }, []);
 
   const applyGpsPosition = useCallback((pos: GeolocationPosition) => {
@@ -322,13 +355,19 @@ export default function App() {
       }
     );
 
-    // When returning from another app, immediately pulse GPS without resetting UI
+    // When returning from another app (e.g. YouTube), resolve cached fused fix in <10ms AND fire fresh GNSS fix
     const refreshGpsOnResume = () => {
       if (document.visibilityState === 'visible') {
+        setNotifPermission(getNotificationPermissionState());
         navigator.geolocation.getCurrentPosition(
           applyGpsPosition,
           () => {},
-          {enableHighAccuracy: true, maximumAge: 1500, timeout: 8000}
+          {enableHighAccuracy: false, maximumAge: 10000, timeout: 2500}
+        );
+        navigator.geolocation.getCurrentPosition(
+          applyGpsPosition,
+          () => {},
+          {enableHighAccuracy: true, maximumAge: 0, timeout: 8000}
         );
       }
     };
@@ -566,6 +605,7 @@ export default function App() {
     setInspectedPoint(null);
     setIsNavigationActive(false);
     setIsRouteDrawerOpen(true);
+    void clearLiveNavNotification();
   }, []);
 
   const handleMapTap = useCallback(
@@ -646,6 +686,136 @@ export default function App() {
   }, []);
 
   const activeRoute = routes.find((r) => r.id === selectedRouteId) ?? routes[0] ?? null;
+  const activeRouteRef = useRef<RouteAlternative | null>(activeRoute);
+  activeRouteRef.current = activeRoute;
+
+  // Listen to Stop Nav button clicks from OS notification shade
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      if (event.data && (event.data as {type?: string}).type === 'WAYFINDER_STOP_NAV') {
+        setIsNavigationActive(false);
+        setIsRouteDrawerOpen(true);
+        setFollowGps(false);
+        void clearLiveNavNotification();
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, []);
+
+  // Push live speed + next-turn notification updates smoothly while navigating (and force push when switching to another app)
+  useEffect(() => {
+    if (!isNavigationActive || !activeRoute || !destination || !notifEnabled) {
+      void clearLiveNavNotification();
+      return;
+    }
+    if (notifPermission !== 'granted') return;
+
+    const progress = computeLiveNavigationProgress(activeRoute, userLocation);
+    void pushLiveNavNotification({
+      speedKmh: liveSpeedKmh,
+      distanceToTurnMeters: progress.distanceToTurnMeters,
+      turnTypeLabel: progress.turnTypeLabel,
+      roadName: progress.nextStep.roadName || progress.nextStep.instruction,
+      remainingMeters: progress.remainingMeters,
+      remainingSeconds: progress.remainingSeconds,
+      destinationName: destination.name,
+    });
+  }, [
+    isNavigationActive,
+    activeRoute,
+    destination,
+    userLocation,
+    liveSpeedKmh,
+    notifEnabled,
+    notifPermission,
+  ]);
+
+  useEffect(() => {
+    const onVisibilityPush = () => {
+      if (
+        document.visibilityState === 'hidden' &&
+        isNavActiveRef.current &&
+        activeRouteRef.current &&
+        destinationRef.current &&
+        notifEnabledRef.current &&
+        getNotificationPermissionState() === 'granted'
+      ) {
+        const prog = computeLiveNavigationProgress(
+          activeRouteRef.current,
+          userLocationRef.current
+        );
+        void pushLiveNavNotification({
+          speedKmh: liveSpeedRef.current,
+          distanceToTurnMeters: prog.distanceToTurnMeters,
+          turnTypeLabel: prog.turnTypeLabel,
+          roadName: prog.nextStep.roadName || prog.nextStep.instruction,
+          remainingMeters: prog.remainingMeters,
+          remainingSeconds: prog.remainingSeconds,
+          destinationName: destinationRef.current.name,
+          force: true,
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityPush);
+    return () => document.removeEventListener('visibilitychange', onVisibilityPush);
+  }, []);
+
+  const handleToggleNotifications = useCallback(async () => {
+    if (notifPermission !== 'granted') {
+      const nextPerm = await requestNavNotificationPermission();
+      setNotifPermission(nextPerm);
+      if (nextPerm === 'granted') {
+        setNotifEnabled(true);
+        try {
+          localStorage.setItem('wayfinder_live_notif_enabled', 'true');
+        } catch {}
+        if (activeRouteRef.current && destinationRef.current) {
+          const prog = computeLiveNavigationProgress(
+            activeRouteRef.current,
+            userLocationRef.current
+          );
+          void pushLiveNavNotification({
+            speedKmh: liveSpeedRef.current,
+            distanceToTurnMeters: prog.distanceToTurnMeters,
+            turnTypeLabel: prog.turnTypeLabel,
+            roadName: prog.nextStep.roadName || prog.nextStep.instruction,
+            remainingMeters: prog.remainingMeters,
+            remainingSeconds: prog.remainingSeconds,
+            destinationName: destinationRef.current.name,
+            force: true,
+          });
+        }
+      }
+      return;
+    }
+
+    const next = !notifEnabled;
+    setNotifEnabled(next);
+    try {
+      localStorage.setItem('wayfinder_live_notif_enabled', next ? 'true' : 'false');
+    } catch {}
+
+    if (!next) {
+      void clearLiveNavNotification();
+    } else if (activeRouteRef.current && destinationRef.current) {
+      const prog = computeLiveNavigationProgress(
+        activeRouteRef.current,
+        userLocationRef.current
+      );
+      void pushLiveNavNotification({
+        speedKmh: liveSpeedRef.current,
+        distanceToTurnMeters: prog.distanceToTurnMeters,
+        turnTypeLabel: prog.turnTypeLabel,
+        roadName: prog.nextStep.roadName || prog.nextStep.instruction,
+        remainingMeters: prog.remainingMeters,
+        remainingSeconds: prog.remainingSeconds,
+        destinationName: destinationRef.current.name,
+        force: true,
+      });
+    }
+  }, [notifEnabled, notifPermission]);
 
   return (
     <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-slate-50">
@@ -724,11 +894,15 @@ export default function App() {
               userLocation={userLocation}
               inspectedPoint={inspectedPoint}
               isNavigationActive={isNavigationActive}
+              notifPermission={notifPermission}
+              notifEnabled={notifEnabled}
+              onToggleNotifications={() => void handleToggleNotifications()}
               onClearInspectedPoint={() => setInspectedPoint(null)}
               onStopNavigation={() => {
                 setIsNavigationActive(false);
                 setIsRouteDrawerOpen(true);
                 setFollowGps(false);
+                void clearLiveNavNotification();
               }}
             />
           )}
@@ -883,6 +1057,24 @@ export default function App() {
                 setFollowGps(false);
                 setIsNavigationActive(true);
                 setIsRouteDrawerOpen(false);
+                if (notifEnabledRef.current) {
+                  void requestNavNotificationPermission().then((perm) => {
+                    setNotifPermission(perm);
+                    if (perm === 'granted' && activeRoute && destination) {
+                      const prog = computeLiveNavigationProgress(activeRoute, userLocation);
+                      void pushLiveNavNotification({
+                        speedKmh: liveSpeedRef.current,
+                        distanceToTurnMeters: prog.distanceToTurnMeters,
+                        turnTypeLabel: prog.turnTypeLabel,
+                        roadName: prog.nextStep.roadName || prog.nextStep.instruction,
+                        remainingMeters: prog.remainingMeters,
+                        remainingSeconds: prog.remainingSeconds,
+                        destinationName: destination.name,
+                        force: true,
+                      });
+                    }
+                  });
+                }
               }}
               onCacheDestinationArea={() => {
                 setOfflineTargetCenter({lat: destination.lat, lng: destination.lng});

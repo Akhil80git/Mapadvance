@@ -640,7 +640,17 @@ const MapCanvasInner: React.FC<MapCanvasProps> = ({
       resizeObserver.observe(el);
     }
 
+    const handleResumeSize = () => {
+      if (document.visibilityState === 'visible') {
+        requestAnimationFrame(() => {
+          map.invalidateSize({pan: false});
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', handleResumeSize);
+
     return () => {
+      document.removeEventListener('visibilitychange', handleResumeSize);
       cancelAnimationFrame(rafId);
       cancelAnimationFrame(resizeRaf);
       resizeObserver?.disconnect();
