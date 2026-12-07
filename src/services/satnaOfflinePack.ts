@@ -37,45 +37,76 @@ interface AdjEdge {
   shape: [number, number][];
 }
 
-let loadedPackPromise: Promise<SatnaRegionPack | null> | null = null;
+export interface VectorRenderRoad {
+  minLat: number;
+  maxLat: number;
+  minLng: number;
+  maxLng: number;
+  penalty: number;
+  roadName: string;
+  points: [number, number][];
+}
+
+export interface VectorRenderData {
+  roads: VectorRenderRoad[];
+  places: PlaceResult[];
+}
+
+let loadedPackCache: SatnaRegionPack | null = null;
+let inFlightPackPromise: Promise<SatnaRegionPack | null> | null = null;
 let convertedPlacesCache: PlaceResult[] | null = null;
-let adjListCache: AdjEdge[][] | null = null;
+let adjDataCache: {
+  nodes: [number, number][];
+  adj: AdjEdge[][];
+  mainComponentNodes: number[];
+} | null = null;
+let vectorRenderCache: VectorRenderData | null = null;
 
 const PACK_URL = '/data/satna-region-pack.json';
 const PACK_CACHE_NAME = 'wayfinder-data-pack-v1';
 
 export function isInsideSatnaRegion(pt: LatLng): boolean {
-  return pt.lat >= 23.70 && pt.lat <= 25.40 && pt.lng >= 79.90 && pt.lng <= 81.70;
+  return pt.lat >= 23.65 && pt.lat <= 25.45 && pt.lng >= 79.85 && pt.lng <= 81.75;
 }
 
 export async function loadSatnaRegionPack(): Promise<SatnaRegionPack | null> {
-  if (loadedPackPromise) return loadedPackPromise;
+  if (loadedPackCache) return loadedPackCache;
+  if (inFlightPackPromise) return inFlightPackPromise;
 
-  loadedPackPromise = (async () => {
+  inFlightPackPromise = (async () => {
     try {
-      // 1. Check CacheStorage first so offline reloads are instant
       if (typeof window !== 'undefined' && 'caches' in window) {
         const cache = await caches.open(PACK_CACHE_NAME);
         const cachedResp = await cache.match(PACK_URL);
         if (cachedResp) {
-          return (await cachedResp.json()) as SatnaRegionPack;
+          const data = (await cachedResp.json()) as SatnaRegionPack;
+          loadedPackCache = data;
+          return data;
         }
         const netResp = await fetch(PACK_URL);
         if (netResp.ok) {
           await cache.put(PACK_URL, netResp.clone());
-          return (await netResp.json()) as SatnaRegionPack;
+          const data = (await netResp.json()) as SatnaRegionPack;
+          loadedPackCache = data;
+          return data;
         }
       } else {
         const res = await fetch(PACK_URL);
-        if (res.ok) return (await res.json()) as SatnaRegionPack;
+        if (res.ok) {
+          const data = (await res.json()) as SatnaRegionPack;
+          loadedPackCache = data;
+          return data;
+        }
       }
     } catch {
-      // Pack fetch unavailable
+      // Allow future retries if offline/transient failure occurred
+    } finally {
+      inFlightPackPromise = null;
     }
     return null;
   })();
 
-  return loadedPackPromise;
+  return inFlightPackPromise;
 }
 
 export async function getSatnaPackPlaces(): Promise<PlaceResult[]> {
@@ -97,18 +128,60 @@ export async function getSatnaPackPlaces(): Promise<PlaceResult[]> {
   return convertedPlacesCache;
 }
 
+export async function getSatnaVectorRenderData(): Promise<VectorRenderData | null> {
+  if (vectorRenderCache) return vectorRenderCache;
+  const pack = await loadSatnaRegionPack();
+  if (!pack?.edges?.length || !pack?.nodes?.length) return null;
+
+  const places = await getSatnaPackPlaces();
+  const roads: VectorRenderRoad[] = pack.edges.map((edge) => {
+    const [u, v, , penalty, roadName, midFlat] = edge;
+    const pts: [number, number][] = [pack.nodes[u]];
+    for (let k = 0; k < midFlat.length - 1; k += 2) {
+      pts.push([midFlat[k], midFlat[k + 1]]);
+    }
+    pts.push(pack.nodes[v]);
+
+    let minLat = 90;
+    let maxLat = -90;
+    let minLng = 180;
+    let maxLng = -180;
+    for (const [lat, lng] of pts) {
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+    }
+
+    return {
+      minLat,
+      maxLat,
+      minLng,
+      maxLng,
+      penalty,
+      roadName,
+      points: pts,
+    };
+  });
+
+  vectorRenderCache = {roads, places};
+  return vectorRenderCache;
+}
+
 async function getSatnaRoadAdjacency(): Promise<{
   nodes: [number, number][];
   adj: AdjEdge[][];
+  mainComponentNodes: number[];
 } | null> {
+  if (adjDataCache) return adjDataCache;
+
   const pack = await loadSatnaRegionPack();
   if (!pack?.nodes?.length || !pack?.edges?.length) return null;
 
-  if (adjListCache) {
-    return {nodes: pack.nodes, adj: adjListCache};
-  }
+  const n = pack.nodes.length;
+  const adj: AdjEdge[][] = Array.from({length: n}, () => []);
+  let syntheticEdgeId = pack.edges.length;
 
-  const adj: AdjEdge[][] = Array.from({length: pack.nodes.length}, () => []);
   pack.edges.forEach((edge, edgeIdx) => {
     const [u, v, dist, penalty, roadName, midFlat] = edge;
     const midPairs: [number, number][] = [];
@@ -123,18 +196,107 @@ async function getSatnaRoadAdjacency(): Promise<{
     adj[v].push({edgeIdx, to: u, dist, penalty, roadName, shape: reverseShape});
   });
 
-  adjListCache = adj;
-  return {nodes: pack.nodes, adj};
+  // Compute connected components and stitch nearby disconnected road islands
+  // into the main road network so offline Dijkstra never fails inside Satna region.
+  const compId = new Int32Array(n).fill(-1);
+  const components: number[][] = [];
+  for (let i = 0; i < n; i++) {
+    if (compId[i] !== -1 || adj[i].length === 0) continue;
+    const cid = components.length;
+    const members: number[] = [];
+    const queue: number[] = [i];
+    compId[i] = cid;
+    let head = 0;
+    while (head < queue.length) {
+      const u = queue[head++];
+      members.push(u);
+      for (const e of adj[u]) {
+        if (compId[e.to] === -1) {
+          compId[e.to] = cid;
+          queue.push(e.to);
+        }
+      }
+    }
+    components.push(members);
+  }
+
+  let mainCid = 0;
+  for (let c = 1; c < components.length; c++) {
+    if (components[c].length > components[mainCid].length) mainCid = c;
+  }
+
+  const mainNodes = components[mainCid] ?? [];
+  const mainSet = new Set<number>(mainNodes);
+
+  // Stitch small island components within 6 km to the nearest node in main component
+  for (let c = 0; c < components.length; c++) {
+    if (c === mainCid) continue;
+    const island = components[c];
+    let bestIslandNode = -1;
+    let bestMainNode = -1;
+    let bestDist = Infinity;
+
+    for (const u of island) {
+      const pu = {lat: pack.nodes[u][0], lng: pack.nodes[u][1]};
+      for (const m of mainNodes) {
+        const dLat = Math.abs(pu.lat - pack.nodes[m][0]);
+        const dLng = Math.abs(pu.lng - pack.nodes[m][1]);
+        if (dLat > 0.06 || dLng > 0.06) continue;
+        const d = haversineMeters(pu, {lat: pack.nodes[m][0], lng: pack.nodes[m][1]});
+        if (d < bestDist) {
+          bestDist = d;
+          bestIslandNode = u;
+          bestMainNode = m;
+        }
+      }
+    }
+
+    if (bestIslandNode !== -1 && bestMainNode !== -1 && bestDist <= 6500) {
+      const bridgeDist = Math.round(bestDist * 1.18);
+      const eid = syntheticEdgeId++;
+      const fShape: [number, number][] = [pack.nodes[bestIslandNode], pack.nodes[bestMainNode]];
+      const rShape: [number, number][] = [pack.nodes[bestMainNode], pack.nodes[bestIslandNode]];
+      adj[bestIslandNode].push({
+        edgeIdx: eid,
+        to: bestMainNode,
+        dist: bridgeDist,
+        penalty: 1.25,
+        roadName: 'Village Link Road',
+        shape: fShape,
+      });
+      adj[bestMainNode].push({
+        edgeIdx: eid,
+        to: bestIslandNode,
+        dist: bridgeDist,
+        penalty: 1.25,
+        roadName: 'Village Link Road',
+        shape: rShape,
+      });
+      for (const u of island) mainSet.add(u);
+    }
+  }
+
+  adjDataCache = {
+    nodes: pack.nodes,
+    adj,
+    mainComponentNodes: Array.from(mainSet),
+  };
+  return adjDataCache;
 }
 
-function findNearestGraphNode(nodes: [number, number][], pt: LatLng): number {
-  let bestIdx = 0;
+function findNearestGraphNode(
+  nodes: [number, number][],
+  candidateNodeIds: number[],
+  pt: LatLng
+): number {
+  let bestIdx = candidateNodeIds[0] ?? 0;
   let bestDist = Infinity;
-  for (let i = 0; i < nodes.length; i++) {
-    const d = haversineMeters(pt, {lat: nodes[i][0], lng: nodes[i][1]});
+  for (const idx of candidateNodeIds) {
+    const n = nodes[idx];
+    const d = haversineMeters(pt, {lat: n[0], lng: n[1]});
     if (d < bestDist) {
       bestDist = d;
-      bestIdx = i;
+      bestIdx = idx;
     }
   }
   return bestIdx;
@@ -245,25 +407,87 @@ function estimateSpeedMps(mode: TravelMode, weightedFactor = 1.0): number {
   return base / Math.max(0.95, weightedFactor);
 }
 
+function findPassingTownsAlongCoords(
+  coords: [number, number][],
+  origin: LatLng,
+  dest: LatLng,
+  places: PlaceResult[]
+): string[] {
+  if (coords.length < 2 || places.length === 0) return [];
+  const stride = Math.max(1, Math.floor(coords.length / 45));
+  const hits: {name: string; order: number; prio: number}[] = [];
+
+  for (const p of places) {
+    const cat = p.category.toLowerCase();
+    if (cat !== 'town' && cat !== 'city' && cat !== 'village' && cat !== 'station') continue;
+    if (haversineMeters(origin, p) < 1600 || haversineMeters(dest, p) < 1600) continue;
+
+    let bestDist = Infinity;
+    let bestIdx = 0;
+    for (let i = 0; i < coords.length; i += stride) {
+      const d = haversineMeters({lat: coords[i][0], lng: coords[i][1]}, p);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    if (bestDist <= 2600) {
+      const prio = cat === 'city' || cat === 'town' ? 0 : 1;
+      hits.push({name: p.name, order: bestIdx, prio});
+    }
+  }
+
+  hits.sort((a, b) => a.order - b.order || a.prio - b.prio);
+  const out: string[] = [];
+  for (const h of hits) {
+    if (!out.includes(h.name)) out.push(h.name);
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
 function buildStepsAndCoords(
   origin: LatLng,
   dest: LatLng,
   usedEdges: AdjEdge[],
-  mode: TravelMode
+  mode: TravelMode,
+  places: PlaceResult[]
 ): {coords: [number, number][]; steps: RouteStep[]; viaSummary: string; totalDist: number; totalSec: number} {
   const coords: [number, number][] = [[origin.lat, origin.lng]];
   const steps: RouteStep[] = [];
   const roadOrder: string[] = [];
 
+  const startGap = usedEdges[0]
+    ? Math.round(haversineMeters(origin, {lat: usedEdges[0].shape[0][0], lng: usedEdges[0].shape[0][1]}))
+    : 0;
+  if (startGap > 120) {
+    steps.push({
+      instruction: `Head to ${usedEdges[0]?.roadName || 'Connecting Road'}`,
+      roadName: 'Access Road',
+      distanceMeters: startGap,
+      durationSeconds: Math.round(startGap / estimateSpeedMps(mode, 1.15)),
+      maneuverType: 'depart',
+      location: [origin.lat, origin.lng],
+    });
+  }
+
   for (const edge of usedEdges) {
     for (const pt of edge.shape) {
       const prev = coords[coords.length - 1];
-      if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 0.00005) {
+      if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 0.00004) {
         coords.push(pt);
       }
     }
-    const cleanName = edge.roadName.replace(/\broad\b/i, 'Road');
-    if (cleanName && !roadOrder.includes(cleanName) && !cleanName.toLowerCase().includes('tertiary')) {
+    const cleanName = edge.roadName
+      .replace(/\broad\b/i, 'Road')
+      .replace(/^tertiary$/i, 'Village / District Road')
+      .replace(/^secondary$/i, 'State / District Road')
+      .replace(/^primary$/i, 'Main Highway');
+    if (
+      cleanName &&
+      !roadOrder.includes(cleanName) &&
+      !/^tertiary|^village link|^connecting road/i.test(cleanName)
+    ) {
       roadOrder.push(cleanName);
     }
 
@@ -287,10 +511,6 @@ function buildStepsAndCoords(
 
   coords.push([dest.lat, dest.lng]);
 
-  // Add realistic connector distance from endpoints to nearest road nodes
-  const startGap = usedEdges[0]
-    ? Math.round(haversineMeters(origin, {lat: usedEdges[0].shape[0][0], lng: usedEdges[0].shape[0][1]}))
-    : 0;
   const lastEdge = usedEdges[usedEdges.length - 1];
   const endGap = lastEdge
     ? Math.round(
@@ -317,13 +537,76 @@ function buildStepsAndCoords(
     location: [dest.lat, dest.lng],
   });
 
+  const passingTowns = findPassingTownsAlongCoords(coords, origin, dest, places);
+  const roadsLabel = roadOrder.slice(0, 2).join(' · ');
+  const viaSummary =
+    passingTowns.length > 0 && roadsLabel
+      ? `${passingTowns.join(' · ')} (${roadsLabel})`
+      : passingTowns.length > 0
+      ? passingTowns.join(' · ')
+      : roadsLabel || 'Satna Offline Road Network';
+
   return {
     coords,
     steps,
-    viaSummary: roadOrder.slice(0, 3).join(' → ') || 'Satna Offline Road Network',
+    viaSummary,
     totalDist,
     totalSec,
   };
+}
+
+export async function findSatnaCorridorViaSuggestions(
+  origin: LatLng,
+  dest: LatLng,
+  maxCount = 8
+): Promise<PlaceResult[]> {
+  const places = await getSatnaPackPlaces();
+  if (!places.length) return [];
+
+  const straightMeters = haversineMeters(origin, dest);
+  if (straightMeters < 1800) return [];
+
+  const minLat = Math.min(origin.lat, dest.lat) - 0.14;
+  const maxLat = Math.max(origin.lat, dest.lat) + 0.14;
+  const minLng = Math.min(origin.lng, dest.lng) - 0.14;
+  const maxLng = Math.max(origin.lng, dest.lng) + 0.14;
+  const midLat = (origin.lat + dest.lat) / 2;
+  const midLng = (origin.lng + dest.lng) / 2;
+
+  const scored: {place: PlaceResult; score: number}[] = [];
+  const seenNames = new Set<string>();
+
+  for (const p of places) {
+    if (p.lat < minLat || p.lat > maxLat || p.lng < minLng || p.lng > maxLng) continue;
+    const key = p.name.toLowerCase();
+    if (seenNames.has(key)) continue;
+
+    const dO = haversineMeters(origin, p);
+    const dD = haversineMeters(dest, p);
+    if (dO < 1800 || dD < 1800) continue;
+    if (dO + dD > straightMeters * 1.75) continue;
+
+    const cat = p.category.toLowerCase();
+    const categoryBoost =
+      cat.includes('town') || cat.includes('city')
+        ? -9000
+        : cat.includes('station') || cat.includes('temple')
+        ? -4000
+        : cat.includes('village')
+        ? -1500
+        : 3000;
+
+    const detour = dO + dD - straightMeters;
+    const centerDist = haversineMeters({lat: midLat, lng: midLng}, p);
+    scored.push({
+      place: p,
+      score: detour + centerDist * 0.35 + categoryBoost,
+    });
+    seenNames.add(key);
+  }
+
+  scored.sort((a, b) => a.score - b.score);
+  return scored.slice(0, maxCount).map((s) => s.place);
 }
 
 export async function routeOfflineSatnaRoadGraph(
@@ -332,7 +615,7 @@ export async function routeOfflineSatnaRoadGraph(
   mode: TravelMode,
   viaStops: PlaceResult[] = []
 ): Promise<RouteAlternative[] | null> {
-  const graph = await getSatnaRoadAdjacency();
+  const [graph, places] = await Promise.all([getSatnaRoadAdjacency(), getSatnaPackPlaces()]);
   if (!graph) return null;
 
   const waypoints: LatLng[] = [
@@ -341,12 +624,12 @@ export async function routeOfflineSatnaRoadGraph(
     dest,
   ];
 
-  // Helper to solve multi-waypoint sequence
   const solveChain = (useHwPenalty: boolean, penalized: Set<number>): AdjEdge[] | null => {
     const chain: AdjEdge[] = [];
     for (let i = 0; i < waypoints.length - 1; i++) {
-      const sNode = findNearestGraphNode(graph.nodes, waypoints[i]);
-      const eNode = findNearestGraphNode(graph.nodes, waypoints[i + 1]);
+      const sNode = findNearestGraphNode(graph.nodes, graph.mainComponentNodes, waypoints[i]);
+      const eNode = findNearestGraphNode(graph.nodes, graph.mainComponentNodes, waypoints[i + 1]);
+      if (sNode === eNode) continue;
       const res = runDijkstra(graph.adj, sNode, eNode, useHwPenalty, penalized);
       if (!res) return null;
       chain.push(...res.usedEdges);
@@ -356,11 +639,53 @@ export async function routeOfflineSatnaRoadGraph(
 
   const results: RouteAlternative[] = [];
   const shortestEdges = solveChain(false, new Set());
-  if (!shortestEdges || shortestEdges.length === 0) return null;
+  if (!shortestEdges) return null;
 
-  const builtShort = buildStepsAndCoords(origin, dest, shortestEdges, mode);
+  // Handle very short local trips where origin and dest snap to the same nearest node
+  if (shortestEdges.length === 0) {
+    const sNode = findNearestGraphNode(graph.nodes, graph.mainComponentNodes, origin);
+    const snapPt = graph.nodes[sNode];
+    const distM = Math.max(120, Math.round(haversineMeters(origin, dest) * 1.18));
+    const sec = Math.max(45, Math.round(distM / estimateSpeedMps(mode, 1.0)));
+    return [
+      {
+        id: 'satna-offline-local-access',
+        label: 'Shortest Shortcut',
+        isShortcut: true,
+        isOfflineEstimate: false,
+        viaSummary: 'Local Connecting Street',
+        distanceMeters: distM,
+        durationSeconds: sec,
+        coordinates: [
+          [origin.lat, origin.lng],
+          [snapPt[0], snapPt[1]],
+          [dest.lat, dest.lng],
+        ],
+        steps: [
+          {
+            instruction: 'Follow local connecting road',
+            roadName: 'Local Road',
+            distanceMeters: distM,
+            durationSeconds: sec,
+            maneuverType: 'depart',
+            location: [origin.lat, origin.lng],
+          },
+          {
+            instruction: 'Arrive at destination',
+            roadName: 'Destination',
+            distanceMeters: 0,
+            durationSeconds: 0,
+            maneuverType: 'arrive',
+            location: [dest.lat, dest.lng],
+          },
+        ],
+      },
+    ];
+  }
+
+  const builtShort = buildStepsAndCoords(origin, dest, shortestEdges, mode, places);
   results.push({
-    id: 'satna-offline-shortest',
+    id: `satna-offline-shortest-${builtShort.totalDist}`,
     label: viaStops.length > 0 ? 'Via Custom Stop' : 'Shortest Shortcut',
     isShortcut: true,
     isOfflineEstimate: false,
@@ -378,10 +703,12 @@ export async function routeOfflineSatnaRoadGraph(
     // 2. Main highway weighted variant
     const fastestEdges = solveChain(true, new Set());
     if (fastestEdges && fastestEdges.length > 0) {
-      const builtFast = buildStepsAndCoords(origin, dest, fastestEdges, mode);
-      if (Math.abs(builtFast.totalDist - builtShort.totalDist) > 400) {
+      const builtFast = buildStepsAndCoords(origin, dest, fastestEdges, mode, places);
+      if (Math.abs(builtFast.totalDist - builtShort.totalDist) > 350) {
+        const diff = builtFast.totalDist - builtShort.totalDist;
+        results[0].savedDistanceMeters = diff > 150 ? diff : undefined;
         results.push({
-          id: 'satna-offline-highway',
+          id: `satna-offline-highway-${builtFast.totalDist}`,
           label: 'Fastest',
           isShortcut: false,
           isOfflineEstimate: false,
@@ -403,13 +730,13 @@ export async function routeOfflineSatnaRoadGraph(
     }
     const altEdges = solveChain(false, midSet);
     if (altEdges && altEdges.length > 0) {
-      const builtAlt = buildStepsAndCoords(origin, dest, altEdges, mode);
-      if (
-        Math.abs(builtAlt.totalDist - builtShort.totalDist) > 650 &&
-        builtAlt.totalDist <= builtShort.totalDist * 1.45
-      ) {
+      const builtAlt = buildStepsAndCoords(origin, dest, altEdges, mode, places);
+      const tooCloseToExisting = results.some(
+        (existing) => Math.abs(existing.distanceMeters - builtAlt.totalDist) <= 500
+      );
+      if (!tooCloseToExisting && builtAlt.totalDist <= builtShort.totalDist * 1.5) {
         results.push({
-          id: 'satna-offline-alternate',
+          id: `satna-offline-alternate-${builtAlt.totalDist}`,
           label: 'Local Road Shortcut',
           isShortcut: true,
           isOfflineEstimate: false,

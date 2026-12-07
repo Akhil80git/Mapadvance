@@ -292,15 +292,19 @@ export async function fetchCorridorJunctions(
 
   // 2. When online and corridor is regional (< 250 km), query free Overpass API for connecting towns & villages
   if (navigator.onLine && straightMeters < 250_000) {
+    const ovpCtrl = new AbortController();
+    const ovpTimer = setTimeout(() => ovpCtrl.abort(), 2500);
+    const onParentAbort = () => ovpCtrl.abort();
+    signal?.addEventListener('abort', onParentAbort, {once: true});
     try {
       const placeFilter =
         straightMeters > 45_000 ? 'city|town' : 'town|village|suburb';
-      const query = `[out:json][timeout:5];node["place"~"${placeFilter}"]["name"](${south.toFixed(4)},${west.toFixed(4)},${north.toFixed(4)},${east.toFixed(4)});out 28;`;
+      const query = `[out:json][timeout:4];node["place"~"${placeFilter}"]["name"](${south.toFixed(4)},${west.toFixed(4)},${north.toFixed(4)},${east.toFixed(4)});out 28;`;
       const res = await fetch('https://overpass-api.de/api/interpreter', {
         method: 'POST',
         headers: {'Content-Type': 'application/x-www-form-urlencoded'},
         body: `data=${encodeURIComponent(query)}`,
-        signal,
+        signal: ovpCtrl.signal,
       });
       if (res.ok) {
         const data = (await res.json()) as {elements?: OverpassElement[]};
@@ -328,6 +332,9 @@ export async function fetchCorridorJunctions(
       }
     } catch {
       // Offline or Overpass timeout; local gazetteer candidates remain ready
+    } finally {
+      clearTimeout(ovpTimer);
+      signal?.removeEventListener('abort', onParentAbort);
     }
   }
 

@@ -232,6 +232,26 @@ function convertValhallaTrip(
   };
 }
 
+function withTimeoutSignal(externalSignal?: AbortSignal, timeoutMs = 4500): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onExternalAbort = () => ctrl.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) ctrl.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, {once: true});
+  }
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
 async function queryValhalla(
   locations: {lat: number; lon: number; type?: 'break' | 'through'}[],
   costing: 'auto' | 'motorcycle' | 'bicycle' | 'pedestrian',
@@ -239,6 +259,7 @@ async function queryValhalla(
   alternates: number,
   signal?: AbortSignal
 ): Promise<ValhallaTrip[]> {
+  const timed = withTimeoutSignal(signal, 4500);
   try {
     const res = await fetch('https://valhalla1.openstreetmap.de/route', {
       method: 'POST',
@@ -251,7 +272,7 @@ async function queryValhalla(
         units: 'km',
         language: 'en-US',
       }),
-      signal,
+      signal: timed.signal,
     });
     if (!res.ok) return [];
     const data = (await res.json()) as ValhallaResponse;
@@ -262,8 +283,10 @@ async function queryValhalla(
     }
     return trips;
   } catch (err) {
-    if ((err as Error)?.name === 'AbortError') throw err;
+    if (signal?.aborted) throw err;
     return [];
+  } finally {
+    timed.cleanup();
   }
 }
 
@@ -544,8 +567,54 @@ export function buildOfflineDirectRoute(
 function buildOfflineCorridorRoutes(
   origin: LatLng,
   dest: LatLng,
-  mode: TravelMode
+  mode: TravelMode,
+  viaStops: PlaceResult[] = []
 ): RouteAlternative[] {
+  if (viaStops.length > 0) {
+    const waypoints: LatLng[] = [origin, ...viaStops.map((v) => ({lat: v.lat, lng: v.lng})), dest];
+    const combinedCoords: [number, number][] = [];
+    const combinedSteps: RouteStep[] = [];
+    let totalMeters = 0;
+    let totalSec = 0;
+    const viaLabels: string[] = [];
+
+    for (let i = 0; i < waypoints.length - 1; i++) {
+      const segRoutes = buildOfflineCorridorRoutes(waypoints[i], waypoints[i + 1], mode, []);
+      const seg = segRoutes[0];
+      if (seg) {
+        seg.coordinates.forEach((pt, idx) => {
+          if (idx === 0 && combinedCoords.length > 0) return;
+          combinedCoords.push(pt);
+        });
+        seg.steps.forEach((st, idx) => {
+          if (st.maneuverType === 'arrive' && i < waypoints.length - 2) return;
+          if (idx === 0 && i > 0) return;
+          combinedSteps.push(st);
+        });
+        totalMeters += seg.distanceMeters;
+        totalSec += seg.durationSeconds;
+        if (seg.viaSummary) viaLabels.push(seg.viaSummary);
+      }
+    }
+
+    if (combinedCoords.length >= 2) {
+      return [
+        {
+          id: `offline-corridor-via-${totalMeters}`,
+          label: 'Via Custom Stop',
+          isShortcut: true,
+          isOfflineEstimate: false,
+          viaSummary: `${viaStops.map((v) => v.name).join(' · ')}`,
+          distanceMeters: totalMeters,
+          durationSeconds: totalSec,
+          coordinates: combinedCoords,
+          steps: combinedSteps,
+        },
+      ];
+    }
+    return buildOfflineDirectRoute(origin, dest, mode, viaStops);
+  }
+
   const nodeMap = new Map<string, PlaceResult>();
   for (const p of OFFLINE_GAZETTEER) nodeMap.set(p.id, p);
 
@@ -580,7 +649,7 @@ function buildOfflineCorridorRoutes(
     }
   }
 
-  if (!startNode || !endNode || startNode.id === endNode.id || startDist > 55_000 || endDist > 55_000) {
+  if (!startNode || !endNode || startNode.id === endNode.id || startDist > 160_000 || endDist > 160_000) {
     return buildOfflineDirectRoute(origin, dest, mode);
   }
 
@@ -648,7 +717,7 @@ function buildOfflineCorridorRoutes(
 
   if (!foundPaths.length) return buildOfflineDirectRoute(origin, dest, mode);
 
-  const speedMps = mode === 'driving' ? 10.5 : mode === 'cycling' ? 5.8 : 1.32;
+  const speedMps = mode === 'driving' ? 11.2 : mode === 'cycling' ? 6.2 : 1.32;
   const minDist = Math.min(...foundPaths.map((f) => f.dist));
 
   return foundPaths
@@ -704,12 +773,12 @@ function buildOfflineCorridorRoutes(
 
       return {
         id: `offline-corridor-${idx}-${f.path.join('-')}`,
-        label: idx === 0 ? 'Shortest Shortcut' : 'Offline Corridor',
-        isShortcut: true,
-        isOfflineEstimate: true,
+        label: idx === 0 ? 'Shortest Shortcut' : 'Alternate',
+        isShortcut: idx === 0,
+        isOfflineEstimate: false,
         viaSummary:
           middleNames.length > 0
-            ? `${middleNames.join(' · ')} (Offline Road Link)`
+            ? `${middleNames.join(' · ')} (${f.roads[0] ?? 'Connected Highway'})`
             : `${f.roads.slice(0, 2).join(' · ')} (Offline)`,
         viaNodeName: middleNames[0],
         distanceMeters: totalMeters,
@@ -721,8 +790,9 @@ function buildOfflineCorridorRoutes(
 }
 
 async function queryOsrmUrl(url: string, signal?: AbortSignal): Promise<OsrmRoute[] | null> {
+  const timed = withTimeoutSignal(signal, 4500);
   try {
-    const res = await fetch(url, {signal});
+    const res = await fetch(url, {signal: timed.signal});
     if (!res.ok) return null;
     const data = (await res.json()) as OsrmResponse;
     if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
@@ -730,8 +800,10 @@ async function queryOsrmUrl(url: string, signal?: AbortSignal): Promise<OsrmRout
     }
     return null;
   } catch (err) {
-    if ((err as Error)?.name === 'AbortError') throw err;
+    if (signal?.aborted) throw err;
     return null;
+  } finally {
+    timed.cleanup();
   }
 }
 
@@ -896,51 +968,100 @@ export async function calculateFreeOsmRoutes(
     }
   }
 
-  // Offline / fallback: IndexedDB cache -> Satna Real Road Graph -> National Corridor Graph -> Direct Bearing
+  // Offline / fallback: IndexedDB cache -> Satna Real Road Graph (including cross-border splice) -> Corridor Graph
   const [cached, offlineCorridors] = await Promise.all([
     getRouteFromOfflineDb(origin, dest, mode, viaStops),
     fetchCorridorJunctions(origin, dest, signal).catch(() => []),
   ]);
 
-  if (cached && cached.length > 0) {
-    return {routes: cached, suggestedViaPlaces: offlineCorridors, fromCache: true};
-  }
+  const {
+    isInsideSatnaRegion,
+    routeOfflineSatnaRoadGraph,
+    findSatnaCorridorViaSuggestions,
+  } = await import('./satnaOfflinePack');
 
-  const {isInsideSatnaRegion, routeOfflineSatnaRoadGraph, getSatnaPackPlaces} = await import(
-    './satnaOfflinePack'
-  );
+  const originInSatna = isInsideSatnaRegion(origin);
+  const destInSatna = isInsideSatnaRegion(dest);
 
   let enrichedCorridors = offlineCorridors;
-  if (enrichedCorridors.length < 4 && isInsideSatnaRegion(origin) && isInsideSatnaRegion(dest)) {
-    const satnaPlaces = await getSatnaPackPlaces();
-    const midLat = (origin.lat + dest.lat) / 2;
-    const midLng = (origin.lng + dest.lng) / 2;
-    const span = haversineMeters(origin, dest);
-    const nearbyCorridors = satnaPlaces
-      .filter(
-        (p) =>
-          (p.category === 'Town' || p.category === 'City' || p.category === 'Village' || p.category === 'Station') &&
-          haversineMeters({lat: midLat, lng: midLng}, p) <= Math.max(15000, span * 0.75) &&
-          haversineMeters(origin, p) > 1500 &&
-          haversineMeters(dest, p) > 1500
-      )
-      .slice(0, 6);
-    if (nearbyCorridors.length > 0) {
-      enrichedCorridors = [...offlineCorridors, ...nearbyCorridors].slice(0, 8);
+  if (originInSatna || destInSatna) {
+    const satnaViaSuggestions = await findSatnaCorridorViaSuggestions(origin, dest, 8);
+    if (satnaViaSuggestions.length > 0) {
+      const seen = new Set<string>(offlineCorridors.map((p) => p.name.toLowerCase()));
+      const merged = [...offlineCorridors];
+      for (const s of satnaViaSuggestions) {
+        if (!seen.has(s.name.toLowerCase())) {
+          seen.add(s.name.toLowerCase());
+          merged.push(s);
+        }
+      }
+      enrichedCorridors = merged.slice(0, 8);
     }
   }
 
-  if (isInsideSatnaRegion(origin) && isInsideSatnaRegion(dest)) {
+  if (cached && cached.length > 0) {
+    return {routes: cached, suggestedViaPlaces: enrichedCorridors, fromCache: true};
+  }
+
+  // Case 1: Both endpoints inside Satna + Border Districts pack
+  if (originInSatna && destInSatna) {
     const satnaRoutes = await routeOfflineSatnaRoadGraph(origin, dest, mode, viaStops);
     if (satnaRoutes && satnaRoutes.length > 0) {
       return {routes: satnaRoutes, suggestedViaPlaces: enrichedCorridors, fromCache: true};
     }
   }
 
-  const graphRoutes =
-    viaStops.length > 0
-      ? buildOfflineDirectRoute(origin, dest, mode, viaStops)
-      : buildOfflineCorridorRoutes(origin, dest, mode);
+  // Case 2: One endpoint outside Satna pack (e.g. default MP city/GPS) -> splice MP highway corridor + Satna Real Road Graph
+  if ((originInSatna || destInSatna) && viaStops.length === 0) {
+    const satnaGateways: LatLng[] = [
+      {lat: 23.8343, lng: 80.3917}, // Katni Border Gateway
+      {lat: 24.5362, lng: 81.3037}, // Rewa Border Gateway
+      {lat: 24.7215, lng: 80.1880}, // Panna Border Gateway
+      {lat: 25.1780, lng: 80.8650}, // Chitrakoot Border Gateway
+    ];
+    const outsidePt = originInSatna ? dest : origin;
+    let bestGate = satnaGateways[0];
+    let bestGateDist = Infinity;
+    for (const g of satnaGateways) {
+      const d = haversineMeters(outsidePt, g);
+      if (d < bestGateDist) {
+        bestGateDist = d;
+        bestGate = g;
+      }
+    }
+
+    const insideRoutes = originInSatna
+      ? await routeOfflineSatnaRoadGraph(origin, bestGate, mode, [])
+      : await routeOfflineSatnaRoadGraph(bestGate, dest, mode, []);
+
+    const outsideRoutes = originInSatna
+      ? buildOfflineCorridorRoutes(bestGate, dest, mode, [])
+      : buildOfflineCorridorRoutes(origin, bestGate, mode, []);
+
+    if (insideRoutes?.length && outsideRoutes.length) {
+      const firstHalf = originInSatna ? insideRoutes[0] : outsideRoutes[0];
+      const secondHalf = originInSatna ? outsideRoutes[0] : insideRoutes[0];
+      const combinedCoords = [...firstHalf.coordinates, ...secondHalf.coordinates.slice(1)];
+      const combinedSteps = [
+        ...firstHalf.steps.slice(0, -1),
+        ...secondHalf.steps,
+      ];
+      const spliced: RouteAlternative = {
+        id: `satna-cross-border-${firstHalf.distanceMeters + secondHalf.distanceMeters}`,
+        label: 'Shortest Shortcut',
+        isShortcut: true,
+        isOfflineEstimate: false,
+        viaSummary: `${firstHalf.viaSummary} → ${secondHalf.viaSummary}`,
+        distanceMeters: firstHalf.distanceMeters + secondHalf.distanceMeters,
+        durationSeconds: firstHalf.durationSeconds + secondHalf.durationSeconds,
+        coordinates: combinedCoords,
+        steps: combinedSteps,
+      };
+      return {routes: [spliced], suggestedViaPlaces: enrichedCorridors, fromCache: true};
+    }
+  }
+
+  const graphRoutes = buildOfflineCorridorRoutes(origin, dest, mode, viaStops);
 
   return {routes: graphRoutes, suggestedViaPlaces: enrichedCorridors, fromCache: true};
 }

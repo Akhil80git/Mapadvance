@@ -1,5 +1,8 @@
 import React, {memo, useEffect, useRef} from 'react';
 import L from 'leaflet';
+import {OFFLINE_GAZETTEER, OFFLINE_ROAD_LINKS} from '../data/offlinePlaces';
+import {getSatnaVectorRenderData, VectorRenderData} from '../services/satnaOfflinePack';
+import {buildTileUrl, MAP_TILE_CONFIG, TILE_CACHE_NAME} from '../services/tileCacher';
 import {
   InspectedRoutePoint,
   LatLng,
@@ -31,44 +34,6 @@ interface MapCanvasProps {
   onUserPanStart: () => void;
 }
 
-const OFFLINE_GRID_TILE =
-  'data:image/svg+xml;charset=utf-8,' +
-  encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-      <rect width="256" height="256" fill="#eef2f6"/>
-      <path d="M64 0V256M128 0V256M192 0V256M0 64H256M0 128H256M0 192H256" stroke="#d8e1eb" stroke-width="1"/>
-      <text x="128" y="132" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#64748b">Offline Grid</text>
-    </svg>`
-  );
-
-const MAP_TILE_CONFIG: Record<
-  MapThemeStyle,
-  {url: string; subdomains?: string; maxZoom: number; attribution: string}
-> = {
-  vibrant: {
-    url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png',
-    subdomains: 'abcd',
-    maxZoom: 19,
-    attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
-  },
-  osm: {
-    url: 'https://tile.openstreetmap.de/{z}/{x}/{y}.png',
-    maxZoom: 19,
-    attribution: '&copy; OpenStreetMap contributors',
-  },
-  terrain: {
-    url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
-    subdomains: 'abc',
-    maxZoom: 17,
-    attribution: '&copy; OpenStreetMap &copy; OpenTopoMap',
-  },
-  satellite: {
-    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{x}/{y}',
-    maxZoom: 18,
-    attribution: 'Imagery &copy; Esri &amp; OpenStreetMap',
-  },
-};
-
 const MADHYA_PRADESH_OUTLINE: [number, number][] = [
   [26.87, 77.95],
   [26.62, 78.80],
@@ -91,6 +56,438 @@ const MADHYA_PRADESH_OUTLINE: [number, number][] = [
   [25.45, 76.60],
   [26.25, 77.15],
 ];
+
+const FALLBACK_STYLE_ORDER: Record<MapThemeStyle, MapThemeStyle[]> = {
+  vibrant: ['vibrant', 'osm', 'terrain', 'satellite'],
+  osm: ['osm', 'vibrant', 'terrain', 'satellite'],
+  terrain: ['terrain', 'vibrant', 'osm', 'satellite'],
+  satellite: ['satellite', 'vibrant', 'osm', 'terrain'],
+};
+
+let sharedTileCachePromise: Promise<Cache | null> | null = null;
+function getTileCache(): Promise<Cache | null> {
+  if (typeof window === 'undefined' || !('caches' in window)) return Promise.resolve(null);
+  if (!sharedTileCachePromise) {
+    sharedTileCachePromise = caches.open(TILE_CACHE_NAME).catch(() => null);
+  }
+  return sharedTileCachePromise;
+}
+
+function tile2lng(x: number, z: number): number {
+  return (x / Math.pow(2, z)) * 360 - 180;
+}
+
+function tile2lat(y: number, z: number): number {
+  const n = Math.PI - (2 * Math.PI * y) / Math.pow(2, z);
+  return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+}
+
+function projectToTilePx(
+  lat: number,
+  lng: number,
+  coords: {z: number; x: number; y: number}
+): [number, number] {
+  const worldSize = 256 * Math.pow(2, coords.z);
+  const wx = ((lng + 180) / 360) * worldSize;
+  const sinLat = Math.max(-0.9999, Math.min(0.9999, Math.sin((lat * Math.PI) / 180)));
+  const wy = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * worldSize;
+  return [wx - coords.x * 256, wy - coords.y * 256];
+}
+
+async function decodeBlobAndDraw(
+  blob: Blob,
+  ctx: CanvasRenderingContext2D,
+  sx: number,
+  sy: number,
+  sw: number,
+  sh: number
+): Promise<boolean> {
+  if (blob.size < 120) return false;
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(blob);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      if (sw === 0 || sh === 0) {
+        ctx.drawImage(bmp, 0, 0, 256, 256);
+      } else {
+        ctx.drawImage(
+          bmp,
+          sx * bmp.width,
+          sy * bmp.height,
+          sw * bmp.width,
+          sh * bmp.height,
+          0,
+          0,
+          256,
+          256
+        );
+      }
+      bmp.close();
+      return true;
+    } catch {
+      // Fallback to HTMLImageElement below
+    }
+  }
+
+  const objUrl = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image decode failed'));
+      el.src = objUrl;
+    });
+    ctx.imageSmoothingEnabled = true;
+    if (sw === 0 || sh === 0) {
+      ctx.drawImage(img, 0, 0, 256, 256);
+    } else {
+      ctx.drawImage(
+        img,
+        sx * img.width,
+        sy * img.height,
+        sw * img.width,
+        sh * img.height,
+        0,
+        0,
+        256,
+        256
+      );
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
+function drawOfflineVectorTile(
+  ctx: CanvasRenderingContext2D,
+  coords: {z: number; x: number; y: number},
+  style: MapThemeStyle,
+  vectorData: VectorRenderData | null,
+  hasRasterBackdrop: boolean
+) {
+  const z = coords.z;
+  const n = Math.pow(2, z);
+  const tx = ((coords.x % n) + n) % n;
+  const ty = coords.y;
+
+  const north = tile2lat(ty, z);
+  const south = tile2lat(ty + 1, z);
+  const west = tile2lng(tx, z);
+  const east = tile2lng(tx + 1, z);
+  const latMargin = (north - south) * 0.25;
+  const lngMargin = (east - west) * 0.25;
+
+  const isSat = style === 'satellite';
+  const isTerrain = style === 'terrain';
+  const isOsm = style === 'osm';
+
+  if (!hasRasterBackdrop) {
+    // Rich map background per chosen theme
+    ctx.fillStyle = isSat ? '#152522' : isTerrain ? '#eef3e6' : isOsm ? '#f2efe9' : '#f4f7fb';
+    ctx.fillRect(0, 0, 256, 256);
+
+    // Subtle elevation/land grid for offline geographic orientation
+    ctx.strokeStyle = isSat
+      ? 'rgba(56, 189, 248, 0.10)'
+      : isTerrain
+      ? 'rgba(101, 163, 13, 0.14)'
+      : 'rgba(148, 163, 184, 0.18)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let g = 64; g < 256; g += 64) {
+      ctx.moveTo(g, 0);
+      ctx.lineTo(g, 256);
+      ctx.moveTo(0, g);
+      ctx.lineTo(256, g);
+    }
+    ctx.stroke();
+
+    // Draw national/MP inter-city highways at regional zoom levels
+    const nodeById = new Map<string, PlaceResult>();
+    for (const p of OFFLINE_GAZETTEER) nodeById.set(p.id, p);
+
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (const [aId, bId] of OFFLINE_ROAD_LINKS) {
+      const a = nodeById.get(aId);
+      const b = nodeById.get(bId);
+      if (!a || !b) continue;
+      if (
+        Math.max(a.lat, b.lat) < south - latMargin ||
+        Math.min(a.lat, b.lat) > north + latMargin ||
+        Math.max(a.lng, b.lng) < west - lngMargin ||
+        Math.min(a.lng, b.lng) > east + lngMargin
+      ) {
+        continue;
+      }
+      const [ax, ay] = projectToTilePx(a.lat, a.lng, coords);
+      const [bx, by] = projectToTilePx(b.lat, b.lng, coords);
+      ctx.strokeStyle = isSat ? 'rgba(250, 204, 21, 0.45)' : 'rgba(249, 115, 22, 0.35)';
+      ctx.lineWidth = z >= 10 ? 4 : 2.5;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+      ctx.stroke();
+    }
+  }
+
+  // Draw detailed 4,561-edge Satna + Border Districts vector roads
+  if (vectorData && z >= 8) {
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const drawnRoads: VectorRenderData['roads'] = [];
+
+    for (const road of vectorData.roads) {
+      if (
+        road.maxLat < south - latMargin ||
+        road.minLat > north + latMargin ||
+        road.maxLng < west - lngMargin ||
+        road.minLng > east + lngMargin
+      ) {
+        continue;
+      }
+      // At low zoom (< 11), only draw main trunks/highways
+      if (z < 11 && road.penalty > 1.15) continue;
+      drawnRoads.push(road);
+    }
+
+    if (!hasRasterBackdrop || z >= 14) {
+      const alpha = hasRasterBackdrop ? 0.55 : 0.95;
+      for (const road of drawnRoads) {
+        const isTrunk = road.penalty <= 1.02;
+        const isPrimary = road.penalty <= 1.12;
+        const baseW = isTrunk ? (z >= 13 ? 5.5 : 3.2) : isPrimary ? (z >= 13 ? 4 : 2.4) : 2.2;
+
+        ctx.beginPath();
+        road.points.forEach(([lat, lng], idx) => {
+          const [px, py] = projectToTilePx(lat, lng, coords);
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+
+        ctx.strokeStyle = isSat ? `rgba(15, 23, 42, ${alpha})` : `rgba(255, 255, 255, ${alpha})`;
+        ctx.lineWidth = baseW + 2;
+        ctx.stroke();
+
+        ctx.strokeStyle = isTrunk
+          ? isSat
+            ? `rgba(251, 191, 36, ${alpha})`
+            : `rgba(249, 115, 22, ${alpha})`
+          : isPrimary
+          ? isSat
+            ? `rgba(56, 189, 248, ${alpha})`
+            : `rgba(250, 204, 21, ${alpha})`
+          : isSat
+          ? `rgba(148, 163, 184, ${alpha})`
+          : `rgba(100, 116, 139, ${alpha * 0.65})`;
+        ctx.lineWidth = baseW;
+        ctx.stroke();
+      }
+    }
+  }
+
+  // Draw crisp place markers & labels when no raster tile exists (or zoomed deeply offline)
+  if (!hasRasterBackdrop) {
+    const labelPool: PlaceResult[] = [...OFFLINE_GAZETTEER];
+    if (vectorData && z >= 10) {
+      for (const p of vectorData.places) {
+        const cat = p.category.toLowerCase();
+        if (z < 12 && cat !== 'city' && cat !== 'town') continue;
+        labelPool.push(p);
+      }
+    }
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    let drawnCount = 0;
+
+    for (const p of labelPool) {
+      if (drawnCount >= 14) break;
+      if (
+        p.lat < south - 0.01 ||
+        p.lat > north + 0.01 ||
+        p.lng < west - 0.01 ||
+        p.lng > east + 0.01
+      ) {
+        continue;
+      }
+      const [px, py] = projectToTilePx(p.lat, p.lng, coords);
+      if (px < 14 || px > 242 || py < 16 || py > 248) continue;
+
+      const isMajor =
+        p.category.toLowerCase().includes('city') || p.category.toLowerCase().includes('town');
+
+      ctx.beginPath();
+      ctx.arc(px, py, isMajor ? 3.5 : 2.3, 0, Math.PI * 2);
+      ctx.fillStyle = isMajor ? '#4f46e5' : '#059669';
+      ctx.fill();
+      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+
+      ctx.font = isMajor
+        ? '700 11px "Plus Jakarta Sans", system-ui, sans-serif'
+        : '600 9.5px "Plus Jakarta Sans", system-ui, sans-serif';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = isSat ? 'rgba(15, 23, 42, 0.92)' : 'rgba(255, 255, 255, 0.95)';
+      ctx.strokeText(p.name, px, py - 5);
+      ctx.fillStyle = isSat ? '#f8fafc' : isMajor ? '#0f172a' : '#334155';
+      ctx.fillText(p.name, px, py - 5);
+      drawnCount++;
+    }
+  }
+}
+
+function createOfflineFirstTileLayer(style: MapThemeStyle): L.GridLayer {
+  const cfg = MAP_TILE_CONFIG[style];
+
+  const OfflineLayer = L.GridLayer.extend({
+    createTile(coords: L.Coords, done: L.DoneCallback): HTMLElement {
+      const tile = document.createElement('canvas');
+      tile.width = 256;
+      tile.height = 256;
+      tile.style.width = '256px';
+      tile.style.height = '256px';
+
+      let cancelled = false;
+      const cleanup = () => {
+        cancelled = true;
+      };
+      this.once('tileunload', (e: L.TileEvent) => {
+        if ((e.tile as unknown) === tile) cleanup();
+      });
+
+      const ctx = tile.getContext('2d');
+      if (!ctx) {
+        done(undefined, tile);
+        return tile;
+      }
+
+      void (async () => {
+        try {
+          const cache = await getTileCache();
+          const vectorDataPromise = getSatnaVectorRenderData().catch(() => null);
+
+          // Respect native max zoom of the provider (e.g. zoom 18/19 upscales cleanly from native zoom)
+          const nativeZ = Math.min(coords.z, cfg.maxNativeZoom);
+          const dzNative = coords.z - nativeZ;
+          const reqX = coords.x >> dzNative;
+          const reqY = coords.y >> dzNative;
+          const exactUrl = buildTileUrl(style, nativeZ, reqX, reqY);
+
+          const calcCrop = (dz: number) => {
+            if (dz <= 0) return {sx: 0, sy: 0, sw: 0, sh: 0};
+            const scale = 1 << dz;
+            const subX = ((coords.x % scale) + scale) % scale;
+            const subY = ((coords.y % scale) + scale) % scale;
+            return {
+              sx: subX / scale,
+              sy: subY / scale,
+              sw: 1 / scale,
+              sh: 1 / scale,
+            };
+          };
+
+          // 1. Exact tile check in CacheStorage (works offline immediately, even in dev preview!)
+          if (cache) {
+            const cachedResp = await cache.match(exactUrl);
+            if (cachedResp && !cancelled) {
+              const blob = await cachedResp.blob();
+              const {sx, sy, sw, sh} = calcCrop(dzNative);
+              const ok = await decodeBlobAndDraw(blob, ctx, sx, sy, sw, sh);
+              if (ok) {
+                if (!cancelled) done(undefined, tile);
+                return;
+              }
+            }
+          }
+
+          // 2. If Online -> fetch with CORS, cache into wayfinder-tiles-v2, and render
+          if (typeof navigator !== 'undefined' && navigator.onLine && !cancelled) {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 5000);
+            try {
+              const resp = await fetch(exactUrl, {mode: 'cors', signal: ctrl.signal});
+              if (resp.ok && !cancelled) {
+                const cloneForCache = resp.clone();
+                const blob = await resp.blob();
+                if (blob.size > 200) {
+                  if (cache) void cache.put(exactUrl, cloneForCache);
+                  const {sx, sy, sw, sh} = calcCrop(dzNative);
+                  const ok = await decodeBlobAndDraw(blob, ctx, sx, sy, sw, sh);
+                  if (ok) {
+                    if (!cancelled) done(undefined, tile);
+                    return;
+                  }
+                }
+              }
+            } catch {
+              // Network timeout or offline mid-flight -> fall through cleanly to offline pyramid/vector
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+
+          if (cancelled) return;
+
+          // 3. Offline Pyramid Fallback: look up cached parent zoom levels across active style + fallback styles
+          let drewRaster = false;
+          if (cache) {
+            const stylesToTry = FALLBACK_STYLE_ORDER[style];
+            outer: for (const tryStyle of stylesToTry) {
+              const tryMaxNative = MAP_TILE_CONFIG[tryStyle].maxNativeZoom;
+              for (let dz = Math.max(0, coords.z - tryMaxNative); dz <= 5; dz++) {
+                const parentZ = coords.z - dz;
+                if (parentZ < 4) break;
+                const px = coords.x >> dz;
+                const py = coords.y >> dz;
+                const parentUrl = buildTileUrl(tryStyle, parentZ, px, py);
+                const parentResp = await cache.match(parentUrl);
+                if (parentResp && !cancelled) {
+                  const blob = await parentResp.blob();
+                  const {sx, sy, sw, sh} = calcCrop(dz);
+                  const ok = await decodeBlobAndDraw(blob, ctx, sx, sy, sw, sh);
+                  if (ok) {
+                    drewRaster = true;
+                    break outer;
+                  }
+                }
+              }
+            }
+          }
+
+          if (cancelled) return;
+
+          // 4. Crisp Live Vector Overlay / Vector Base Map from Satna + Border Districts Offline Pack
+          const vectorData = await vectorDataPromise;
+          if (!drewRaster || coords.z >= 14) {
+            drawOfflineVectorTile(ctx, coords, style, vectorData, drewRaster);
+          }
+
+          if (!cancelled) done(undefined, tile);
+        } catch {
+          if (!cancelled) done(undefined, tile);
+        }
+      })();
+
+      return tile;
+    },
+  });
+
+  return new (OfflineLayer as unknown as new (opts: L.GridLayerOptions) => L.GridLayer)({
+    tileSize: 256,
+    maxZoom: cfg.maxZoom,
+    minZoom: 4,
+    keepBuffer: 3,
+    updateWhenZooming: false,
+    updateWhenIdle: false,
+    attribution: cfg.attribution,
+  });
+}
 
 const MapCanvasInner: React.FC<MapCanvasProps> = ({
   center,
@@ -115,11 +512,16 @@ const MapCanvasInner: React.FC<MapCanvasProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const tileLayerRef = useRef<L.GridLayer | null>(null);
   const appliedMapStyleRef = useRef<MapThemeStyle | null>(null);
   const gpsLayerRef = useRef<L.LayerGroup | null>(null);
+  const gpsMarkerRef = useRef<L.Marker | null>(null);
+  const gpsCircleRef = useRef<L.Circle | null>(null);
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
-  const pinLayerRef = useRef<L.LayerGroup | null>(null);
+  const originMarkerRef = useRef<L.Marker | null>(null);
+  const originLayerRef = useRef<L.LayerGroup | null>(null);
+  const viaLayerRef = useRef<L.LayerGroup | null>(null);
+  const destLayerRef = useRef<L.LayerGroup | null>(null);
   const stepLayerRef = useRef<L.LayerGroup | null>(null);
   const inspectedLayerRef = useRef<L.LayerGroup | null>(null);
   const lastFittedRouteKeyRef = useRef<string>('');
@@ -147,6 +549,7 @@ const MapCanvasInner: React.FC<MapCanvasProps> = ({
       center: [center.lat, center.lng],
       zoom: targetZoom,
       minZoom: 4,
+      maxZoom: 19,
       maxBounds: indiaFocusBounds,
       maxBoundsViscosity: 0.75,
       zoomControl: false,
@@ -161,15 +564,7 @@ const MapCanvasInner: React.FC<MapCanvasProps> = ({
 
     L.control.zoom({position: 'topright'}).addTo(map);
 
-    const cfg = MAP_TILE_CONFIG[mapStyle];
-    tileLayerRef.current = L.tileLayer(cfg.url, {
-      subdomains: cfg.subdomains ?? 'abc',
-      maxZoom: cfg.maxZoom,
-      keepBuffer: 4,
-      updateWhenZooming: false,
-      errorTileUrl: OFFLINE_GRID_TILE,
-      attribution: cfg.attribution,
-    }).addTo(map);
+    tileLayerRef.current = createOfflineFirstTileLayer(mapStyle).addTo(map);
     appliedMapStyleRef.current = mapStyle;
 
     L.polygon(MADHYA_PRADESH_OUTLINE, {
@@ -184,7 +579,9 @@ const MapCanvasInner: React.FC<MapCanvasProps> = ({
 
     gpsLayerRef.current = L.layerGroup().addTo(map);
     routeLayerRef.current = L.layerGroup().addTo(map);
-    pinLayerRef.current = L.layerGroup().addTo(map);
+    originLayerRef.current = L.layerGroup().addTo(map);
+    viaLayerRef.current = L.layerGroup().addTo(map);
+    destLayerRef.current = L.layerGroup().addTo(map);
     stepLayerRef.current = L.layerGroup().addTo(map);
     inspectedLayerRef.current = L.layerGroup().addTo(map);
 
@@ -248,15 +645,7 @@ const MapCanvasInner: React.FC<MapCanvasProps> = ({
       map.removeLayer(tileLayerRef.current);
     }
 
-    const cfg = MAP_TILE_CONFIG[mapStyle];
-    tileLayerRef.current = L.tileLayer(cfg.url, {
-      subdomains: cfg.subdomains ?? 'abc',
-      maxZoom: cfg.maxZoom,
-      keepBuffer: 4,
-      updateWhenZooming: false,
-      errorTileUrl: OFFLINE_GRID_TILE,
-      attribution: cfg.attribution,
-    }).addTo(map);
+    tileLayerRef.current = createOfflineFirstTileLayer(mapStyle).addTo(map);
     tileLayerRef.current.bringToBack();
   }, [mapStyle]);
 
@@ -285,65 +674,97 @@ const MapCanvasInner: React.FC<MapCanvasProps> = ({
     }
   }, [viewTrigger, center, targetZoom]);
 
-  // Lightweight Live GPS Sonar Puck
+  // Smoothly update Live GPS Sonar Puck in-place without recreating DOM on every tick
   useEffect(() => {
     const layer = gpsLayerRef.current;
     if (!layer) return;
-    layer.clearLayers();
 
-    if (!userLocation) return;
-
-    if (accuracyMeters && accuracyMeters > 10) {
-      L.circle([userLocation.lat, userLocation.lng], {
-        radius: Math.min(accuracyMeters, 250),
-        color: '#4f46e5',
-        weight: 1.5,
-        opacity: 0.35,
-        fillColor: '#6366f1',
-        fillOpacity: 0.12,
-        interactive: false,
-      }).addTo(layer);
+    if (!userLocation) {
+      layer.clearLayers();
+      gpsMarkerRef.current = null;
+      gpsCircleRef.current = null;
+      return;
     }
 
-    const puckIcon = L.divIcon({
-      className: 'gps-user-puck',
-      iconSize: [30, 30],
-      iconAnchor: [15, 15],
-      html: `<div style="position:relative;width:30px;height:30px;display:flex;align-items:center;justify-content:center;">
-        <span class="gps-sonar-ring" style="position:absolute;width:24px;height:24px;border-radius:9999px;background:rgba(59,130,246,0.35);border:1.5px solid rgba(59,130,246,0.5);"></span>
-        <span style="position:relative;width:15px;height:15px;border-radius:9999px;background:linear-gradient(135deg,#2563eb,#06b6d4);border:2.5px solid #ffffff;box-shadow:0 2px 6px rgba(37,99,235,0.45);"></span>
-      </div>`,
-    });
+    if (accuracyMeters && accuracyMeters > 10) {
+      const clampedRadius = Math.min(accuracyMeters, 250);
+      if (gpsCircleRef.current) {
+        gpsCircleRef.current.setLatLng([userLocation.lat, userLocation.lng]);
+        gpsCircleRef.current.setRadius(clampedRadius);
+      } else {
+        gpsCircleRef.current = L.circle([userLocation.lat, userLocation.lng], {
+          radius: clampedRadius,
+          color: '#4f46e5',
+          weight: 1.5,
+          opacity: 0.35,
+          fillColor: '#6366f1',
+          fillOpacity: 0.12,
+          interactive: false,
+        }).addTo(layer);
+      }
+    } else if (gpsCircleRef.current) {
+      layer.removeLayer(gpsCircleRef.current);
+      gpsCircleRef.current = null;
+    }
 
-    L.marker([userLocation.lat, userLocation.lng], {
-      icon: puckIcon,
-      zIndexOffset: 900,
-    })
-      .bindTooltip('Your Live Location', {direction: 'top', offset: [0, -12]})
-      .addTo(layer);
+    if (gpsMarkerRef.current) {
+      gpsMarkerRef.current.setLatLng([userLocation.lat, userLocation.lng]);
+    } else {
+      const puckIcon = L.divIcon({
+        className: 'gps-user-puck',
+        iconSize: [30, 30],
+        iconAnchor: [15, 15],
+        html: `<div style="position:relative;width:30px;height:30px;display:flex;align-items:center;justify-content:center;">
+          <span class="gps-sonar-ring" style="position:absolute;width:24px;height:24px;border-radius:9999px;background:rgba(59,130,246,0.35);border:1.5px solid rgba(59,130,246,0.5);"></span>
+          <span style="position:relative;width:15px;height:15px;border-radius:9999px;background:linear-gradient(135deg,#2563eb,#06b6d4);border:2.5px solid #ffffff;box-shadow:0 2px 6px rgba(37,99,235,0.45);"></span>
+        </div>`,
+      });
+
+      gpsMarkerRef.current = L.marker([userLocation.lat, userLocation.lng], {
+        icon: puckIcon,
+        zIndexOffset: 900,
+      })
+        .bindTooltip('Your Live Location', {direction: 'top', offset: [0, -12]})
+        .addTo(layer);
+    }
   }, [userLocation, accuracyMeters]);
 
-  // Render Origin, Via Stops & Animated Drop Destination Pin
+  // Update Start Point (Origin) smoothly without touching Destination Pin
   useEffect(() => {
-    const layer = pinLayerRef.current;
+    const layer = originLayerRef.current;
     if (!layer) return;
-    layer.clearLayers();
 
-    if (
-      origin &&
+    const showOrigin =
+      Boolean(origin) &&
       (!userLocation ||
-        Math.hypot(origin.lat - userLocation.lat, origin.lng - userLocation.lng) > 0.0004)
-    ) {
+        Math.hypot(origin!.lat - userLocation.lat, origin!.lng - userLocation.lng) > 0.0004);
+
+    if (!showOrigin || !origin) {
+      layer.clearLayers();
+      originMarkerRef.current = null;
+      return;
+    }
+
+    if (originMarkerRef.current) {
+      originMarkerRef.current.setLatLng([origin.lat, origin.lng]);
+    } else {
       const originIcon = L.divIcon({
         className: 'origin-pin',
         iconSize: [20, 20],
         iconAnchor: [10, 10],
         html: `<div style="width:20px;height:20px;border-radius:9999px;background:linear-gradient(135deg,#10b981,#0d9488);border:3px solid #ffffff;box-shadow:0 2px 6px rgba(13,148,136,0.4);"></div>`,
       });
-      L.marker([origin.lat, origin.lng], {icon: originIcon})
+      originMarkerRef.current = L.marker([origin.lat, origin.lng], {icon: originIcon})
         .bindTooltip('Start Point', {direction: 'top', offset: [0, -10]})
         .addTo(layer);
     }
+  }, [origin?.lat, origin?.lng, userLocation?.lat, userLocation?.lng]);
+
+  // Render Via Stops independently
+  useEffect(() => {
+    const layer = viaLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
 
     viaStops.forEach((stop, idx) => {
       const viaIcon = L.divIcon({
@@ -356,35 +777,42 @@ const MapCanvasInner: React.FC<MapCanvasProps> = ({
         .bindTooltip(`Via: ${stop.name}`, {direction: 'top', offset: [0, -10]})
         .addTo(layer);
     });
+  }, [viaStops]);
 
-    if (destination) {
-      const destIcon = L.divIcon({
-        className: 'dest-pin',
-        iconSize: [38, 46],
-        iconAnchor: [19, 44],
-        html: `<div class="dest-pin-animate" style="display:flex;flex-direction:column;align-items:center;">
-          <svg width="38" height="46" viewBox="0 0 40 48" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <defs>
-              <linearGradient id="destGrad" x1="4" y1="0" x2="36" y2="44" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stop-color="#f43f5e"/>
-                <stop offset="55%" stop-color="#e11d48"/>
-                <stop offset="100%" stop-color="#9333ea"/>
-              </linearGradient>
-            </defs>
-            <path d="M20 0C9.506 0 1 8.506 1 19C1 33.25 20 46 20 46C20 46 39 33.25 39 19C39 8.506 30.494 0 20 0Z" fill="url(#destGrad)" stroke="#ffffff" stroke-width="2"/>
-            <circle cx="20" cy="19" r="7" fill="#ffffff"/>
-            <circle cx="20" cy="19" r="3" fill="#e11d48"/>
-          </svg>
-        </div>`,
-      });
-      L.marker([destination.lat, destination.lng], {
-        icon: destIcon,
-        zIndexOffset: 950,
-      })
-        .bindTooltip(destination.name, {direction: 'top', offset: [0, -40]})
-        .addTo(layer);
-    }
-  }, [origin, userLocation, viaStops, destination]);
+  // Render rock-steady Destination (Point B) pin — strictly keyed on destination identity & coords
+  useEffect(() => {
+    const layer = destLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+
+    if (!destination) return;
+
+    const destIcon = L.divIcon({
+      className: 'dest-pin',
+      iconSize: [38, 46],
+      iconAnchor: [19, 44],
+      html: `<div style="display:flex;flex-direction:column;align-items:center;">
+        <svg width="38" height="46" viewBox="0 0 40 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="destGrad" x1="4" y1="0" x2="36" y2="44" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#f43f5e"/>
+              <stop offset="55%" stop-color="#e11d48"/>
+              <stop offset="100%" stop-color="#9333ea"/>
+            </linearGradient>
+          </defs>
+          <path d="M20 0C9.506 0 1 8.506 1 19C1 33.25 20 46 20 46C20 46 39 33.25 39 19C39 8.506 30.494 0 20 0Z" fill="url(#destGrad)" stroke="#ffffff" stroke-width="2"/>
+          <circle cx="20" cy="19" r="7" fill="#ffffff"/>
+          <circle cx="20" cy="19" r="3" fill="#e11d48"/>
+        </svg>
+      </div>`,
+    });
+    L.marker([destination.lat, destination.lng], {
+      icon: destIcon,
+      zIndexOffset: 950,
+    })
+      .bindTooltip(destination.name, {direction: 'top', offset: [0, -40]})
+      .addTo(layer);
+  }, [destination?.id, destination?.lat, destination?.lng, destination?.name]);
 
   // Render High-Speed Canvas Vector Route Alternatives & Active Ribbon
   useEffect(() => {

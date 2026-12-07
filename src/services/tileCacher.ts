@@ -1,7 +1,76 @@
-import {LatLng, OfflineRegion} from '../types/maps';
+import {LatLng, MapThemeStyle, OfflineRegion} from '../types/maps';
 import {saveOfflineRegion} from './offlineDb';
 
 export const TILE_CACHE_NAME = 'wayfinder-tiles-v2';
+
+export interface TileStyleConfig {
+  id: MapThemeStyle;
+  label: string;
+  urlTemplate: string;
+  subdomains?: string;
+  yxOrder?: boolean;
+  maxZoom: number;
+  maxNativeZoom: number;
+  attribution: string;
+}
+
+export const MAP_TILE_CONFIG: Record<MapThemeStyle, TileStyleConfig> = {
+  vibrant: {
+    id: 'vibrant',
+    label: 'Color Street',
+    urlTemplate:
+      'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+    yxOrder: true,
+    maxZoom: 19,
+    maxNativeZoom: 18,
+    attribution: '&copy; Esri &amp; OpenStreetMap contributors',
+  },
+  osm: {
+    id: 'osm',
+    label: 'OSM Map',
+    urlTemplate: 'https://tile.openstreetmap.de/{z}/{x}/{y}.png',
+    maxZoom: 19,
+    maxNativeZoom: 18,
+    attribution: '&copy; OpenStreetMap contributors',
+  },
+  terrain: {
+    id: 'terrain',
+    label: 'Terrain Hills',
+    urlTemplate: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
+    subdomains: 'abc',
+    maxZoom: 18,
+    maxNativeZoom: 16,
+    attribution: '&copy; OpenStreetMap &copy; OpenTopoMap',
+  },
+  satellite: {
+    id: 'satellite',
+    label: 'Satellite',
+    urlTemplate:
+      'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    yxOrder: true,
+    maxZoom: 19,
+    maxNativeZoom: 17,
+    attribution: 'Imagery &copy; Esri &amp; OpenStreetMap',
+  },
+};
+
+export function buildTileUrl(style: MapThemeStyle, z: number, x: number, y: number): string {
+  const cfg = MAP_TILE_CONFIG[style];
+  const n = Math.pow(2, z);
+  const wrappedX = ((x % n) + n) % n;
+  const clampedY = Math.max(0, Math.min(n - 1, y));
+
+  let url = cfg.urlTemplate
+    .replace('{z}', String(z))
+    .replace('{x}', String(wrappedX))
+    .replace('{y}', String(clampedY));
+
+  if (cfg.subdomains && cfg.subdomains.length > 0) {
+    const subIdx = (Math.abs(wrappedX) + Math.abs(clampedY)) % cfg.subdomains.length;
+    url = url.replace('{s}', cfg.subdomains[subIdx]);
+  }
+  return url;
+}
 
 function latLngToTile(lat: number, lng: number, zoom: number): {x: number; y: number} {
   const n = Math.pow(2, zoom);
@@ -23,7 +92,7 @@ function addTileRect(
   north: number,
   east: number,
   zooms: number[],
-  includeOsmMirror = true
+  styles: MapThemeStyle[]
 ) {
   for (const z of zooms) {
     const nw = latLngToTile(north, west, z);
@@ -35,9 +104,8 @@ function addTileRect(
 
     for (let x = minX; x <= maxX; x++) {
       for (let y = minY; y <= maxY; y++) {
-        urlSet.add(`https://a.basemaps.cartocdn.com/rastertiles/voyager/${z}/${x}/${y}.png`);
-        if (includeOsmMirror) {
-          urlSet.add(`https://tile.openstreetmap.de/${z}/${x}/${y}.png`);
+        for (const style of styles) {
+          urlSet.add(buildTileUrl(style, z, x, y));
         }
       }
     }
@@ -47,11 +115,15 @@ function addTileRect(
 export function buildAreaTileUrls(
   center: LatLng,
   zoomLevels: number[] = [12, 13, 14, 15],
-  radiusKm = 3.2
+  radiusKm = 3.0,
+  includeSatellite = false
 ): string[] {
   const urlSet = new Set<string>();
   const dLat = radiusKm / 111;
   const dLng = radiusKm / (111 * Math.max(0.2, Math.cos((center.lat * Math.PI) / 180)));
+  const styles: MapThemeStyle[] = includeSatellite
+    ? ['vibrant', 'osm', 'satellite']
+    : ['vibrant', 'osm'];
 
   addTileRect(
     urlSet,
@@ -60,17 +132,29 @@ export function buildAreaTileUrls(
     center.lat + dLat,
     center.lng + dLng,
     zoomLevels,
-    true
+    styles
   );
   return Array.from(urlSet);
 }
 
 // Covers Satna District + Maihar + Border Districts (Rewa, Panna, Katni, Chitrakoot)
-export function buildSatnaRegionTileUrls(): string[] {
+export function buildSatnaRegionTileUrls(includeSatellite = false): string[] {
   const urlSet = new Set<string>();
+  const overviewStyles: MapThemeStyle[] = includeSatellite
+    ? ['vibrant', 'osm', 'satellite']
+    : ['vibrant', 'osm'];
 
-  // 1. Full Satna + Maihar + Border Districts overview & village roads (Zoom 9 to 13)
-  addTileRect(urlSet, 23.88, 80.10, 25.24, 81.48, [9, 10, 11, 12, 13], false);
+  // 1. Full Satna + Maihar + Border Districts overview & village roads (Zoom 9 to 12/13)
+  addTileRect(urlSet, 23.88, 80.10, 25.24, 81.48, [9, 10, 11, 12], overviewStyles);
+  addTileRect(
+    urlSet,
+    23.88,
+    80.10,
+    25.24,
+    81.48,
+    [13],
+    includeSatellite ? ['vibrant', 'satellite'] : ['vibrant']
+  );
 
   // 2. High-detail Zoom 14 street tiles around every Satna & border district hub
   const hubs: LatLng[] = [
@@ -93,7 +177,15 @@ export function buildSatnaRegionTileUrls(): string[] {
   for (const h of hubs) {
     const dLat = 5.5 / 111;
     const dLng = 5.5 / (111 * 0.91);
-    addTileRect(urlSet, h.lat - dLat, h.lng - dLng, h.lat + dLat, h.lng + dLng, [14], false);
+    addTileRect(
+      urlSet,
+      h.lat - dLat,
+      h.lng - dLng,
+      h.lat + dLat,
+      h.lng + dLng,
+      [14],
+      includeSatellite ? ['vibrant', 'satellite'] : ['vibrant', 'osm']
+    );
   }
 
   return Array.from(urlSet);
@@ -170,9 +262,10 @@ export async function downloadAreaTilesOffline(
   regionName: string,
   center: LatLng,
   onProgress: (progress: TileDownloadProgress) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  includeSatellite = false
 ): Promise<OfflineRegion> {
-  const urls = buildAreaTileUrls(center, [12, 13, 14, 15], 2.8);
+  const urls = buildAreaTileUrls(center, [12, 13, 14, 15], 2.8, includeSatellite);
   const {total, failed} = await cacheUrlList(urls, onProgress, signal);
 
   const region: OfflineRegion = {
@@ -190,9 +283,10 @@ export async function downloadAreaTilesOffline(
 
 export async function downloadSatnaRegionPackTilesOffline(
   onProgress: (progress: TileDownloadProgress) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  includeSatellite = false
 ): Promise<OfflineRegion> {
-  const urls = buildSatnaRegionTileUrls();
+  const urls = buildSatnaRegionTileUrls(includeSatellite);
   const {total, failed} = await cacheUrlList(urls, onProgress, signal);
 
   const region: OfflineRegion = {
@@ -218,7 +312,7 @@ export async function getOfflineTileStats(): Promise<{
   try {
     const cache = await caches.open(TILE_CACHE_NAME);
     const keys = await cache.keys();
-    const estimatedMb = (keys.length * 24) / 1024;
+    const estimatedMb = (keys.length * 16) / 1024;
     return {tileCount: keys.length, estimatedMb};
   } catch {
     return {tileCount: 0, estimatedMb: 0};

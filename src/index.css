@@ -62,26 +62,6 @@
   animation: gpsSonar 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
-@keyframes pinDropBounce {
-  0% {
-    transform: translate3d(0, -18px, 0) scale(0.8);
-    opacity: 0;
-  }
-  70% {
-    transform: translate3d(0, 2px, 0) scale(1.04);
-    opacity: 1;
-  }
-  100% {
-    transform: translate3d(0, 0, 0) scale(1);
-    opacity: 1;
-  }
-}
-
-.dest-pin-animate {
-  will-change: transform, opacity;
-  animation: pinDropBounce 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
-}
-
 /* Stylized crisp Leaflet zoom & tooltip controls (zero heavy backdrop-blur overhead) */
 .leaflet-control-zoom {
   border: 1px solid rgba(148, 163, 184, 0.45) !important;
@@ -155,8 +135,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .gps-sonar-ring,
-  .dest-pin-animate {
+  .gps-sonar-ring {
     animation: none !important;
   }
 }

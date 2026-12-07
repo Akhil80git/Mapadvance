@@ -46,11 +46,12 @@ export const OfflineManagerModal: React.FC<OfflineManagerModalProps> = ({
   });
   const [progress, setProgress] = useState<TileDownloadProgress | null>(null);
   const [downloadKind, setDownloadKind] = useState<'area' | 'satna' | null>(null);
+  const [includeSatellite, setIncludeSatellite] = useState(true);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  const satnaTileCount = buildSatnaRegionTileUrls().length;
-  const satnaEstimatedMb = Math.round((satnaTileCount * 24) / 1024);
+  const satnaTileCount = buildSatnaRegionTileUrls(includeSatellite).length;
+  const satnaEstimatedMb = Math.round((satnaTileCount * 16) / 1024);
 
   const refreshData = async () => {
     const [rList, stats] = await Promise.all([listOfflineRegions(), getOfflineTileStats()]);
@@ -88,7 +89,8 @@ export const OfflineManagerModal: React.FC<OfflineManagerModalProps> = ({
         regionLabel || `Area (${currentMapCenter.lat.toFixed(2)}, ${currentMapCenter.lng.toFixed(2)})`,
         currentMapCenter,
         (p) => setProgress(p),
-        ctrl.signal
+        ctrl.signal,
+        includeSatellite
       );
       setStatusMessage(`Saved ${saved.tileCount} map tiles for instant offline use.`);
       await refreshData();
@@ -103,7 +105,7 @@ export const OfflineManagerModal: React.FC<OfflineManagerModalProps> = ({
   const handleDownloadSatnaFullPack = async () => {
     if (!isOnline) {
       setStatusMessage(
-        'Villages & roads database is already offline; connect to internet once to cache visual map tiles.'
+        'Villages, roads & offline vector map are already active; connect to internet once to save Satellite & Street raster tiles.'
       );
       return;
     }
@@ -115,7 +117,8 @@ export const OfflineManagerModal: React.FC<OfflineManagerModalProps> = ({
     try {
       const saved = await downloadSatnaRegionPackTilesOffline(
         (p) => setProgress(p),
-        ctrl.signal
+        ctrl.signal,
+        includeSatellite
       );
       setStatusMessage(
         `Satna & Border Districts offline pack ready (${saved.tileCount.toLocaleString()} map tiles saved).`
@@ -206,6 +209,19 @@ export const OfflineManagerModal: React.FC<OfflineManagerModalProps> = ({
                 </div>
               </div>
             </div>
+
+            <label className="flex items-center gap-2.5 rounded-xl bg-white/80 border border-indigo-100 px-3 py-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeSatellite}
+                disabled={isDownloading}
+                onChange={(e) => setIncludeSatellite(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              <span className="text-xs font-semibold text-slate-800">
+                Include Satellite + Color Street + OSM tiles
+              </span>
+            </label>
 
             {downloadKind === 'satna' && progress && (
               <div className="space-y-1.5 pt-1">
